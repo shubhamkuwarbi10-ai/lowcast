@@ -12,9 +12,9 @@ use lowcast::link::{LinkStats, Prober};
 use lowcast::netinfo::{self, LocalNet};
 use lowcast::protocol::{Codec, DisplayInfo, NetKind, ReceiverStatus, DEFAULT_PORT};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -72,6 +72,26 @@ struct Prefs {
     /// Receivers added by address (not found automatically).
     manual: Vec<String>,
     last_device: Option<String>,
+    /// Show technical details (codec, encoder, link numbers, live charts).
+    advanced: bool,
+    /// Sound level per device (0-100), by device key. Missing = 100.
+    volumes: HashMap<String, u32>,
+    /// Devices whose sound is muted (the level is kept for unmuting).
+    muted: Vec<String>,
+}
+
+impl Prefs {
+    fn volume(&self, key: &str) -> u32 {
+        self.volumes.get(key).copied().unwrap_or(100)
+    }
+    /// What is actually sent: 0 when muted.
+    fn effective_volume(&self, key: &str) -> u32 {
+        if self.muted.iter().any(|m| m == key) {
+            0
+        } else {
+            self.volume(key)
+        }
+    }
 }
 
 impl Default for Prefs {
@@ -89,6 +109,9 @@ impl Default for Prefs {
             ffmpeg: String::new(),
             manual: Vec::new(),
             last_device: None,
+            advanced: false,
+            volumes: HashMap::new(),
+            muted: Vec::new(),
         }
     }
 }
@@ -155,12 +178,15 @@ struct CastHandle {
     settings: Settings,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<CastStatus>>,
+    /// Sound level 0-100; read by the audio sender for every chunk, so changes are instant.
+    volume: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl CastHandle {
-    fn start(device: Device, settings: Settings, devices: Devices, ctx: egui::Context) -> Self {
+    fn start(device: Device, settings: Settings, volume: u32, devices: Devices, ctx: egui::Context) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let volume = Arc::new(AtomicU32::new(volume));
         let status = Arc::new(Mutex::new(CastStatus {
             phase: Phase::Starting,
             display: None,
@@ -171,12 +197,12 @@ impl CastHandle {
             error: None,
             attempts: 0,
         }));
-        let (st, s2, d2, set2) = (stop.clone(), status.clone(), device.clone(), settings.clone());
+        let (st, s2, d2, set2, v2) = (stop.clone(), status.clone(), device.clone(), settings.clone(), volume.clone());
         let thread = std::thread::Builder::new()
             .name("lowcast-cast".into())
-            .spawn(move || cast_loop(d2, set2, devices, st, s2, ctx))
+            .spawn(move || cast_loop(d2, set2, v2, devices, st, s2, ctx))
             .ok();
-        CastHandle { device, settings, stop, status, thread }
+        CastHandle { device, settings, stop, status, volume, thread }
     }
 
     fn status(&self) -> CastStatus {
@@ -196,7 +222,7 @@ impl Drop for CastHandle {
     }
 }
 
-fn cast_loop(device: Device, s: Settings, devices: Devices, stop: Arc<AtomicBool>, status: Arc<Mutex<CastStatus>>, ctx: egui::Context) {
+fn cast_loop(device: Device, s: Settings, volume: Arc<AtomicU32>, devices: Devices, stop: Arc<AtomicBool>, status: Arc<Mutex<CastStatus>>, ctx: egui::Context) {
     let set = |f: &dyn Fn(&mut CastStatus)| {
         f(&mut status.lock().unwrap());
         ctx.request_repaint();
@@ -219,7 +245,7 @@ fn cast_loop(device: Device, s: Settings, devices: Devices, stop: Arc<AtomicBool
             } else {
                 devices.list().into_iter().find(|f| f.name == device.name).map(|f| f.addrs).unwrap_or_else(|| device.addrs.clone())
             };
-            engine::session(&s, size, &addrs, &mut preferred, &mut || stop.load(Ordering::Relaxed), &mut |ev| {
+            engine::session(&s, size, &addrs, &mut preferred, &volume, &mut || stop.load(Ordering::Relaxed), &mut |ev| {
                 let mut c = status.lock().unwrap();
                 match ev {
                     Event::Connected { display, .. } => c.display = Some(display),
@@ -285,6 +311,7 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        flat_style(&cc.egui_ctx);
         let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         let ctx = cc.egui_ctx.clone();
         let watcher = Watcher::start(move || ctx.request_repaint()).map_err(|e| format!("{e:#}"));
@@ -398,17 +425,35 @@ impl App {
         let devices = self.watcher.as_ref().map(|w| w.devices.clone()).unwrap_or_default();
         self.cast = None; // stops the previous session first
         self.prefs.last_device = Some(d.key.clone());
-        self.cast = Some(CastHandle::start(d, s, devices, ctx.clone()));
+        let vol = self.prefs.effective_volume(&d.key);
+        self.cast = Some(CastHandle::start(d, s, vol, devices, ctx.clone()));
         self.changed_at = None;
     }
 }
 
 // ---------- small widgets ----------
 
+/// Square corners and no shadows, in both light and dark themes.
+fn flat_style(ctx: &egui::Context) {
+    use egui::{CornerRadius, Shadow};
+    ctx.all_styles_mut(|s| {
+        let v = &mut s.visuals;
+        v.window_corner_radius = CornerRadius::ZERO;
+        v.menu_corner_radius = CornerRadius::ZERO;
+        v.window_shadow = Shadow::NONE;
+        v.popup_shadow = Shadow::NONE;
+        let w = &mut v.widgets;
+        for wv in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            wv.corner_radius = CornerRadius::ZERO;
+            wv.expansion = 0.0;
+        }
+    });
+}
+
 fn badge(ui: &mut egui::Ui, text: &str) {
     let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), Color32::WHITE);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(58.0, 22.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(70, 110, 170));
+    ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(70, 110, 170));
     ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
 }
 
@@ -428,9 +473,22 @@ fn bars(ui: &mut egui::Ui, n: Option<u8>) -> egui::Response {
         let x = rect.left() + i as f32 * 5.5;
         let r = egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + 4.0, rect.bottom()));
         let on = n.is_some_and(|n| i < n);
-        ui.painter().rect_filled(r, 1.0, if on { color } else { off });
+        ui.painter().rect_filled(r, 0.0, if on { color } else { off });
     }
     resp
+}
+
+/// "4K screen", "1080p screen"...: what a non-technical user recognises.
+fn simple_screen_name(display: Option<(u32, u32, u32)>) -> Option<String> {
+    let (w, h, _) = display?;
+    let short = w.min(h);
+    Some(match short {
+        2160.. => "4K screen".into(),
+        1440..=2159 => "1440p screen".into(),
+        1080..=1439 => "1080p screen".into(),
+        720..=1079 => "720p screen".into(),
+        _ => format!("{w}×{h} screen"),
+    })
 }
 
 fn net_text(kind: NetKind, wifi: &Option<lowcast::protocol::WifiInfo>) -> String {
@@ -466,7 +524,7 @@ fn link_text(l: &Option<LinkStats>) -> String {
 /// A small line chart of the last minute.
 fn sparkline(ui: &mut egui::Ui, values: &[f64], max: f64, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(260.0), 34.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    ui.painter().rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
     if values.len() < 2 || max <= 0.0 {
         return;
     }
@@ -550,12 +608,29 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("LowCast").strong());
-                ui.label(RichText::new("screen casting on your network").weak());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.toggle_value(&mut self.prefs.advanced, "Advanced")
+                        .on_hover_text("Show technical details: codec, encoder, bitrate, link numbers and live charts.");
+                    ui.add_space(12.0);
+                    let adv = self.prefs.advanced;
                     let n = self.local_net.lock().unwrap().clone();
                     match n {
                         None => {
                             ui.label("This PC: checking network…");
+                        }
+                        Some(n) if !adv => {
+                            let pct = n.wifi.as_ref().and_then(|w| w.signal_pct);
+                            let b = match n.kind {
+                                NetKind::Ethernet => Some(4),
+                                _ => pct.map(netinfo::bars_from_pct),
+                            };
+                            ui.label(match n.kind {
+                                NetKind::Wifi => "Wi-Fi",
+                                NetKind::Ethernet => "Wired",
+                                NetKind::Unknown => "Network",
+                            });
+                            bars(ui, b);
+                            ui.label(RichText::new("This PC:").weak());
                         }
                         Some(n) => {
                             let pct = n.wifi.as_ref().and_then(|w| w.signal_pct);
@@ -636,12 +711,16 @@ impl eframe::App for App {
                                             ui.label(RichText::new("in use").weak().small());
                                         }
                                     });
-                                    let disp = d.display.map(|(w, h, f)| format!("{w}×{h} · {f} Hz · ")).unwrap_or_default();
-                                    let ip = d.ping_addr().or(d.addrs.first().copied()).map(|a| a.ip().to_string()).unwrap_or_default();
-                                    ui.label(RichText::new(format!("{disp}{ip}")).weak().small());
-                                    let remote: Option<ReceiverStatus> = l.as_ref().and_then(|l| l.remote.clone());
-                                    let net = remote.map(|r| net_text(r.net, &r.wifi)).unwrap_or_else(|| "connection type not reported".into());
-                                    ui.label(RichText::new(net).small());
+                                    if self.prefs.advanced {
+                                        let disp = d.display.map(|(w, h, f)| format!("{w}×{h} · {f} Hz · ")).unwrap_or_default();
+                                        let ip = d.ping_addr().or(d.addrs.first().copied()).map(|a| a.ip().to_string()).unwrap_or_default();
+                                        ui.label(RichText::new(format!("{disp}{ip}")).weak().small());
+                                        let remote: Option<ReceiverStatus> = l.as_ref().and_then(|l| l.remote.clone());
+                                        let net = remote.map(|r| net_text(r.net, &r.wifi)).unwrap_or_else(|| "connection type not reported".into());
+                                        ui.label(RichText::new(net).small());
+                                    } else if let Some(t) = simple_screen_name(d.display) {
+                                        ui.label(RichText::new(t).weak().small());
+                                    }
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if d.manual && ui.small_button("Remove").clicked() {
@@ -652,7 +731,9 @@ impl eframe::App for App {
                                             "Link to this device, from UDP pings twice a second:\nround-trip time and lost replies over the last 10 s.\n\
                                              4 bars: under 6 ms and no loss. Does not measure spare bandwidth.",
                                         );
-                                        ui.label(RichText::new(link_text(&l)).small());
+                                        if self.prefs.advanced {
+                                            ui.label(RichText::new(link_text(&l)).small());
+                                        }
                                     });
                                 });
                             });
@@ -746,6 +827,37 @@ impl App {
                 self.cast = None;
             }
         });
+        // Volume for the device being cast to, else the one picked; remembered per device.
+        if let Some(d) = active.or_else(|| sel.cloned()) {
+            ui.add_space(8.0);
+            self.volume_row(ui, &d);
+        }
+    }
+
+    fn volume_row(&mut self, ui: &mut egui::Ui, d: &Device) {
+        ui.horizontal(|ui| {
+            if !self.prefs.audio {
+                ui.label(RichText::new("Sound is off. Turn it on under Settings.").weak());
+                return;
+            }
+            ui.label(format!("Volume on {}", d.name));
+            let muted = self.prefs.muted.contains(&d.key);
+            let mut v = self.prefs.volume(&d.key);
+            if ui.add_enabled(!muted, egui::Slider::new(&mut v, 0..=100).suffix("%")).changed() {
+                self.prefs.volumes.insert(d.key.clone(), v);
+            }
+            let mut m = muted;
+            if ui.toggle_value(&mut m, "Mute").changed() {
+                if m {
+                    self.prefs.muted.push(d.key.clone());
+                } else {
+                    self.prefs.muted.retain(|k| k != &d.key);
+                }
+            }
+        });
+        if let Some(c) = self.cast.as_ref().filter(|c| c.device.key == d.key) {
+            c.volume.store(self.prefs.effective_volume(&d.key), Ordering::Relaxed);
+        }
     }
 
     fn status_panel(&self, ui: &mut egui::Ui, link: &dyn Fn(&Device) -> Option<LinkStats>) {
@@ -766,6 +878,15 @@ impl App {
             ui.label(RichText::new(txt).color(color).strong().size(16.0));
             if let Some(e) = &st.error {
                 ui.label(RichText::new(e).small().color(Color32::from_rgb(220, 120, 100)));
+            }
+            if !self.prefs.advanced {
+                if let Some((_, p, _)) = &st.sending {
+                    ui.label(format!("{}×{} at {} fps", p.w, p.h, p.fps));
+                }
+                if let Some(Err(e)) = &st.audio {
+                    ui.label(RichText::new(format!("No sound: {e}")).weak());
+                }
+                return;
             }
             if let Some((src, p, enc)) = &st.sending {
                 let size = if (p.w, p.h) == *src {
@@ -884,6 +1005,9 @@ impl App {
                     }
                 });
                 let src = screens.as_ref().and_then(|l| l.get(self.prefs.monitor as usize).copied());
+                if !self.prefs.advanced {
+                    return;
+                }
                 if let (Some(src), Some(d)) = (src, sel) {
                     if let Some(t) = preview(src, d, &self.prefs) {
                         ui.label(RichText::new(t).weak().small());
@@ -912,6 +1036,9 @@ impl App {
                         ui.selectable_value(&mut self.prefs.fps, f, text(f));
                     }
                 });
+                if !self.prefs.advanced {
+                    return;
+                }
                 if let Some(h) = hz.filter(|h| self.prefs.fps > *h) {
                     ui.label(RichText::new(format!("Above the receiver's {h} Hz: the extra frames cannot be shown.")).weak().small());
                 }
@@ -920,6 +1047,14 @@ impl App {
                 }
             });
             ui.end_row();
+
+            ui.label("Sound");
+            ui.checkbox(&mut self.prefs.audio, "Send this PC's sound");
+            ui.end_row();
+
+            if !self.prefs.advanced {
+                return;
+            }
 
             ui.label("Bitrate");
             ui.horizontal(|ui| {
@@ -952,10 +1087,6 @@ impl App {
             });
             ui.end_row();
 
-            ui.label("Sound");
-            ui.checkbox(&mut self.prefs.audio, "Send this PC's sound (uncompressed, about 1.5 Mbit/s)");
-            ui.end_row();
-
             ui.label("Motion sharpness");
             ui.vertical(|ui| {
                 ui.add(egui::Slider::new(&mut self.prefs.burst_frames, 2..=16).text("frames of burst"));
@@ -967,7 +1098,10 @@ impl App {
             });
             ui.end_row();
         });
-        if let Some(f) = &self.ffmpeg {
+        if !self.prefs.advanced {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Codec, encoder and bitrate are chosen automatically. Turn on Advanced to change them.").weak().small());
+        } else if let Some(f) = &self.ffmpeg {
             ui.add_space(8.0);
             ui.label(RichText::new(format!("FFmpeg: {f}")).weak().small());
         }

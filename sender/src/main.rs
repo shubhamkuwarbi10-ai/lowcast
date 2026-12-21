@@ -313,6 +313,7 @@ fn cast(a: CastArgs) -> Result<()> {
     let input = stdin_lines();
     let mut target = parse_target(&a.to);
     let mut preferred: Option<String> = None;
+    let volume = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(100));
     loop {
         let Some((name, addrs)) = resolve(&target, &input)? else { return Ok(()) };
         if matches!(target, Target::Any) {
@@ -327,7 +328,7 @@ fn cast(a: CastArgs) -> Result<()> {
             }
             end.is_some()
         };
-        let res = engine::session(&settings, src, &addrs, &mut preferred, &mut stop, &mut |ev| print_event(&name, ev));
+        let res = engine::session(&settings, src, &addrs, &mut preferred, &volume, &mut stop, &mut |ev| print_event(&name, ev));
         match (res, end) {
             (Ok(()), Some(End::Switch)) => {
                 println!("\nStopped casting to {name}.");

@@ -62,6 +62,19 @@ pub fn to_s16le<T: Copy>(data: &[T], in_ch: usize, to_f32: impl Fn(T) -> f32) ->
     out
 }
 
+/// Scale s16le samples in place. `pct` is the slider position: 100 leaves the sound
+/// untouched, 0 is silence. Squared, so equal slider steps sound like equal steps.
+pub fn apply_volume(pcm: &mut [u8], pct: u32) {
+    if pct >= 100 {
+        return;
+    }
+    let g = (pct as f32 / 100.0).powi(2);
+    for s in pcm.chunks_exact_mut(2) {
+        let v = i16::from_le_bytes([s[0], s[1]]) as f32 * g;
+        s.copy_from_slice(&(v.round() as i16).to_le_bytes());
+    }
+}
+
 #[cfg(windows)]
 pub fn start(_ffmpeg: &str, device: Option<&str>) -> Result<AudioCapture> {
     use anyhow::{bail, Context};
@@ -161,6 +174,20 @@ mod tests {
         let r = i16::from_le_bytes([pcm[2], pcm[3]]);
         assert_eq!(pcm.len(), 4);
         assert!((l - (0.6414 * 32767.0) as i16).abs() <= 1 && (r - (-0.3586 * 32767.0) as i16).abs() <= 1);
+    }
+
+    #[test]
+    fn volume_scales_samples() {
+        let orig: Vec<u8> = [1000i16, -1000, 32767, -32768].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut full = orig.clone();
+        apply_volume(&mut full, 100);
+        assert_eq!(full, orig);
+        let mut half = orig.clone();
+        apply_volume(&mut half, 50); // squared: a quarter of the amplitude
+        assert_eq!(&half[..4], &[250i16.to_le_bytes(), (-250i16).to_le_bytes()].concat()[..]);
+        let mut mute = orig.clone();
+        apply_volume(&mut mute, 0);
+        assert!(mute.iter().all(|b| *b == 0));
     }
 
     #[test]

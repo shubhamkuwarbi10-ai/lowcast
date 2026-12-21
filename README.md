@@ -69,7 +69,10 @@ have not been tried on real screens yet; see "What was tested". Reports are welc
 
 **Cast with the window app**
 
-Start `lowcast-app`. The window has three parts:
+Start `lowcast-app`. By default it shows only what most people need: devices, the cast
+button, volume, screen, resolution, frame rate and sound. Turn on **Advanced** (top right)
+for everything below: IP addresses, link numbers, live charts, bitrate, codec, encoder.
+The window has three parts:
 
 - **Devices** (left): every receiver on your network with its type (TV, phone, tablet, PC),
   screen size, IP address and **link quality**: signal bars, round-trip time and lost
@@ -176,6 +179,11 @@ The sender captures **whatever the PC is playing** and sends it on the same conn
 **Why uncompressed PCM:** 48 kHz stereo is 1.5 Mbit/s, about a tenth of the video. Opus or AAC would save that bandwidth but add 5–25 ms of encode and decode delay. Audio is captured in ~10 ms chunks and goes straight into a small low-latency `AudioTrack`.
 
 **Lip sync:** audio normally arrives *before* the matching picture, because video still has to be encoded, decoded and shown. Playing audio as early as possible would therefore put the sound ahead of the lips. Every packet carries the PC's clock, so the receiver measures *when each frame actually appears* and *when each audio chunk will actually be heard* (using `AudioTimestamp`, which includes the output's own latency). It then holds audio back by exactly the difference. The two clocks never need to agree: their unknown offset cancels out in the comparison. Audio is never delayed more than the picture requires.
+
+**Volume per device:** the window app has a volume slider and a Mute button for the device you
+cast to. It is remembered for each device and changes the sound at once, without restarting
+the cast. It scales the samples on the PC (100% = untouched), so the TV's own volume still
+works on top of it.
 
 What the receiver cannot see is processing *inside* a TV or soundbar. For that, press **◀ / ▶** on the remote while casting to add 0–500 ms of audio delay in 10 ms steps; the setting is remembered. The stats overlay shows how much audio is being held for sync. Bluetooth headphones on the receiver add 150–250 ms to the *audio*; that cannot be fixed by delaying audio, and delaying video to match is not implemented.
 

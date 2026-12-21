@@ -8,6 +8,7 @@ use crate::{audio, flv, plan};
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,11 +70,13 @@ pub fn connect(addrs: &[SocketAddr]) -> Result<(TcpStream, SocketAddr)> {
 
 /// Cast until `stop()` returns true (checked every frame) or the connection fails.
 /// `preferred` remembers the encoder that worked so reconnects start instantly.
+/// `volume` (0-100) can change while casting; it scales the sound before it is sent.
 pub fn session(
     s: &Settings,
     src: (u32, u32),
     addrs: &[SocketAddr],
     preferred: &mut Option<String>,
+    volume: &Arc<AtomicU32>,
     stop: &mut dyn FnMut() -> bool,
     on: &mut dyn FnMut(Event),
 ) -> Result<()> {
@@ -151,15 +154,17 @@ pub fn session(
         let w = w.clone();
         let rx = cap.rx;
         let counter = audio_bytes.clone();
+        let volume = volume.clone();
         std::thread::spawn(move || {
             let mut scratch = Vec::new();
             // Ends when the capture is dropped (session over) or the socket fails.
-            for chunk in rx {
+            for mut chunk in rx {
+                audio::apply_volume(&mut chunk.pcm, volume.load(Ordering::Relaxed));
                 let mut s = w.lock().unwrap();
                 if write_frame(&mut *s, FLAG_AUDIO, chunk.ts_us, &chunk.pcm, &mut scratch).is_err() {
                     break;
                 }
-                counter.fetch_add(chunk.pcm.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                counter.fetch_add(chunk.pcm.len() as u64, Ordering::Relaxed);
             }
         });
         cap.keep_alive
@@ -182,7 +187,7 @@ pub fn session(
         let dt = tick.elapsed();
         if dt >= Duration::from_secs(1) {
             let secs = dt.as_secs_f64();
-            let ab = audio_bytes.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let ab = audio_bytes.swap(0, Ordering::Relaxed);
             on(Event::Stats(Stats {
                 fps: frames as f64 / secs,
                 video_mbps: bytes as f64 * 8.0 / secs / 1e6,
