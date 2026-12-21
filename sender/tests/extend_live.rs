@@ -95,6 +95,9 @@ fn two_receivers_become_two_screens_in_a_row_and_go_away_after() {
     let a2 = displays::list().unwrap().into_iter().find(|d| d.id == got2[0].id).unwrap();
     assert_eq!((a2.w, a2.h), (1920, 1080));
     println!("generations a {ga}->{} b {gb}->{}", e.generation("a"), e.generation("b"));
+    assert!(e.generation("a") > ga, "resized screen must restart its capture");
+    assert_eq!(e.generation("b"), gb, "the other screen must not restart");
+    assert_eq!(capture_size(got2[0].target), (1920, 1080));
 
     // Nothing wanted: the extra screens leave the desktop, the PC's screens are as before.
     e.set(vec![]);

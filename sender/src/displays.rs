@@ -195,6 +195,13 @@ pub fn arrange(rects: &[Rect], primary: usize, moving: usize, anchor: usize, sid
     Ok(r)
 }
 
+/// Are some displays showing the same picture (Win+P "Duplicate")? They then share one
+/// desktop source, so one GDI name. Windows picks this by itself for some new sets of
+/// monitors, e.g. right after a virtual monitor is added.
+pub fn cloned(list: &[Display]) -> bool {
+    list.iter().enumerate().any(|(i, a)| list[..i].iter().any(|b| b.gdi_name.eq_ignore_ascii_case(&a.gdi_name)))
+}
+
 /// Indices (into `path_ids`, one monitor id per active path) of the paths to keep for
 /// `show_only(wanted)`, in the order of `wanted` (the first becomes primary).
 pub fn select_paths(path_ids: &[String], wanted: &[&str]) -> Result<Vec<usize>> {
@@ -331,6 +338,21 @@ pub fn switch_off(ids: &[&str]) -> Result<()> {
     {
         let _ = ids;
         bail!("changing the display layout is only supported on Windows")
+    }
+}
+
+/// End "Duplicate" between displays: each duplicated display gets its own part of the
+/// desktop (Windows places it next to the others; use `place` after). Saved. Returns
+/// whether anything changed. Unlike Win+P "Extend" this does not depend on what Windows
+/// remembered for this set of monitors, which can itself be a duplicate.
+pub fn unclone() -> Result<bool> {
+    #[cfg(windows)]
+    {
+        imp::unclone()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
     }
 }
 
@@ -806,6 +828,40 @@ mod imp {
             .collect())
     }
 
+    pub fn unclone() -> Result<bool> {
+        let (active, modes) = query(QDC_ONLY_ACTIVE_PATHS)?;
+        let (all, _) = query(QDC_ALL_PATHS)?;
+        let src = |p: &DISPLAYCONFIG_PATH_INFO| (luid_u64(p.sourceInfo.adapterId), p.sourceInfo.id);
+        let tgt = |p: &DISPLAYCONFIG_PATH_INFO| (luid_u64(p.targetInfo.adapterId), p.targetInfo.id);
+        let mut used: Vec<(u64, u32)> = Vec::new();
+        let mut out: Paths = Vec::new();
+        let mut changed = false;
+        for p in &active {
+            if !used.contains(&src(p)) {
+                used.push(src(p));
+                out.push(*p);
+                continue;
+            }
+            // Same target, a source nobody shows: QDC_ALL_PATHS lists every valid pairing.
+            let q = all
+                .iter()
+                .find(|q| tgt(q) == tgt(p) && !used.contains(&src(q)) && !active.iter().any(|a| src(a) == src(q)))
+                .with_context(|| format!("no free desktop for duplicated display {}", path_monitor_id(p)))?;
+            let mut q = *q;
+            q.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            q.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            q.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            used.push(src(&q));
+            out.push(q);
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        apply(&out, &modes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE)?;
+        Ok(true)
+    }
+
     pub fn set_extend_all() -> Result<()> {
         let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_PATH_ORDER_CHANGES) };
         if r == 0 && inactive_connected()?.is_empty() {
@@ -978,6 +1034,14 @@ mod tests {
         assert_eq!(select_paths(&ids, &[&ids[2], &ids[0], &ids[2]]).unwrap(), vec![2, 0], "order kept, duplicates dropped");
         assert!(select_paths(&ids, &[]).is_err());
         assert!(select_paths(&ids, &["nope"]).is_err());
+    }
+
+    #[test]
+    fn duplicate_mode_is_detected_by_shared_gdi_name() {
+        let d = |gdi: &str| Display { id: gdi.into(), gdi_name: gdi.into(), name: String::new(), is_virtual: false, primary: false, x: 0, y: 0, w: 1, h: 1, hz: 60.0, capture: None };
+        assert!(!cloned(&[d(r"\\.\DISPLAY1"), d(r"\\.\DISPLAY2")]));
+        assert!(cloned(&[d(r"\\.\DISPLAY1"), d(r"\\.\DISPLAY2"), d(r"\\.\display1")]));
+        assert!(!cloned(&[]));
     }
 
     #[test]

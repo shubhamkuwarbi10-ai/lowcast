@@ -268,15 +268,18 @@ Safety: "Only this device" is never saved as your display layout. It reverts aft
 stop, or when the app closes. A crash or reboot also brings your screens back. When no
 device uses an extra screen, the virtual screens are taken off the desktop.
 
+Windows sometimes shows a newly added set of monitors as duplicates. LowCast detects
+that and gives each screen its own part of the desktop before sizing and placing it.
+
 Why not one driver for every platform: each OS has its own display-driver model.
 - Windows: IddCx (what this driver is).
 - macOS: only a private API (CGVirtualDisplay).
 - Linux: the compositor (GNOME/KDE virtual monitors over PipeWire) or a kernel module
   (evdi).
 
-A custom Windows driver would only be worth it if measurements showed this one is a
-bottleneck. Capture and encode of a virtual screen goes through the same Desktop
-Duplication path as a real monitor.
+A custom Windows driver would only be worth it if this one were a bottleneck. It is not:
+a virtual screen is captured through the same Desktop Duplication path as a real monitor
+and encoded at 60 fps with no copy through the CPU (see "What was tested").
 
 ## What was tested
 
@@ -298,7 +301,11 @@ Duplication path as a real monitor.
 | Shared encoding (`tests/share_live.rs`, real sessions to in-process receivers) | pass: 2 receivers on 1 encoder; late joiner gets a keyframe, the first receiver's largest gap 76 ms; receivers wanting H.264 and HEVC get separate encoders |
 | `lowcast-bench selftest` (the measuring tool checked against known input) and `run`/`scale` hard checks (handshake, parameter sets, SPS size = Start size, keyframes, no stall > 1 s, sender exits and leaves no FFmpeg behind) | pass |
 | Capturing a chosen display on any GPU (`--display`) | pass on the built-in display (Intel GPU, Quick Sync zero-copy) |
-| Extra screens with the Virtual Display Driver (`tests/extend_live.rs`) | written; **not yet run** (driver not installed on the test PC) |
+| Virtual Display Driver 26.12.3 control (`vdd_live` tests): install, settings, 2 monitors and back | pass |
+| Extra screens (`tests/extend_live.rs`): two receivers become 1280×720 and 1920×1080 screens in a row right of the main one; each captured at its own size; resizing one restarts only that one; afterwards the PC's layout is exactly as before | pass |
+| "Only this device": the PC's screen switches off, the virtual one becomes main and is captured, it reverts by itself after 15 s without Keep | pass |
+| Casting a virtual screen, 1080p60 with motion (`lowcast-bench`) | pass: 60 fps, NVENC zero-copy (the virtual screen renders on the RTX 3060), about 6% of one core; 3 receivers sharing it: 60 fps each, same GPU load |
+| Idle virtual screen with `--skip-static` | 41 frames in 4 s instead of 208 |
 
 ## Known limitations
 

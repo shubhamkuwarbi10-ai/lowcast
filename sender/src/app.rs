@@ -338,11 +338,11 @@ fn cast_loop(device: Device, s: Settings, volume: Arc<AtomicU32>, devices: Devic
                 set(&|c| c.note = None);
                 gen = screen_gen();
                 let a = a.map_err(|e| anyhow::anyhow!("extra screen: {e}"))?;
-                if target != Some(a.target) {
-                    target = Some(a.target);
-                    src = None;
+                if target.as_ref() != Some(&a) {
+                    src = None; // other display or size: measure it again
                 }
-                s.target = target;
+                s.target = Some(a.target);
+                target = Some(a);
             }
             let size = match src {
                 Some(s) => s,

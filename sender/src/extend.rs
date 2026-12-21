@@ -33,6 +33,8 @@ pub struct Assigned {
     /// `displays::Display::id`
     pub id: String,
     pub target: CaptureTarget,
+    /// Its size and refresh rate: a change restarts the capture, like a new target.
+    pub mode: VirtualMode,
 }
 
 #[derive(Default)]
@@ -232,6 +234,16 @@ fn apply(want: &[Want], only: &mut Option<TempLayout>) -> (HashMap<String, Resul
     if ids.len() != want.len() {
         return fail(format!("expected {} virtual screens, Windows has {}", want.len(), ids.len()));
     }
+    // Windows may have put the new set of monitors in "Duplicate": modes and positions can
+    // only be set per screen once each has its own part of the desktop.
+    if displays::list().map(|l| displays::cloned(&l)).unwrap_or(false) {
+        if let Err(e) = displays::unclone() {
+            return fail(format!("the screens are duplicated and separating them failed: {e:#}"));
+        }
+        if displays::list().map(|l| displays::cloned(&l)).unwrap_or(false) {
+            return fail("the screens are still duplicated (Win+P: Extend)".into());
+        }
+    }
     let mut errs: HashMap<usize, String> = HashMap::new();
     for (i, (w, id)) in want.iter().zip(&ids).enumerate() {
         if let Err(e) = displays::set_mode(id, w.mode.w, w.mode.h, w.mode.hz) {
@@ -277,7 +289,7 @@ fn apply(want: &[Want], only: &mut Option<TempLayout>) -> (HashMap<String, Resul
         .map(|(i, (w, id))| {
             let r = match (errs.remove(&i), list.iter().find(|d| d.id.eq_ignore_ascii_case(id))) {
                 (Some(e), _) => Err(e),
-                (None, Some(d)) => d.capture.map(|target| Assigned { id: id.clone(), target }).ok_or_else(|| "the virtual screen cannot be captured".to_string()),
+                (None, Some(d)) => d.capture.map(|target| Assigned { id: id.clone(), target, mode: w.mode }).ok_or_else(|| "the virtual screen cannot be captured".to_string()),
                 (None, None) => Err("the virtual screen is not on the desktop".to_string()),
             };
             (w.key.clone(), r)

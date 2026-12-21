@@ -294,6 +294,8 @@ fn vdd(cmd: VddCmd) -> Result<()> {
         }
         VddCmd::Set { modes } => {
             let ids = vdd::set_monitors(&modes)?;
+            // Windows can show a new set of monitors as duplicates of each other.
+            lowcast::displays::unclone()?;
             println!("{} virtual screen(s) ready:", ids.len());
             for id in ids {
                 println!("  {id}");
