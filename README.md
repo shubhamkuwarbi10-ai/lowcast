@@ -226,6 +226,58 @@ Also measured:
 
 **Measuring the full delay yourself:** show a millisecond stopwatch on the PC (for example an online stopwatch page). Film the PC screen and the TV together with your phone's slow-motion camera, then compare the two readings across 10 or more frames. Report the median and the worst case, not the best frame. The receiver's stats overlay (press OK or tap while casting) shows fps, bitrate, decode time and skipped frames.
 
+## Several receivers, and receivers as extra screens
+
+**Several receivers.** Receivers that need the same picture (same screen, codec, size and
+frame rate) share one capture and one encoder. A receiver that joins mid-cast gets a fresh
+keyframe without interrupting the others. A slow receiver skips to the next keyframe
+instead of holding everyone back. From the command line, repeat `--to`:
+`lowcast cast --to "Living room TV" --to 192.168.1.40`.
+
+Measured on the test laptop (1080p60 H.264, Quick Sync, `lowcast-bench scale`):
+
+| receivers | one sender per receiver: fps / CPU (% of a core) / GPU 3D | shared sender: fps / CPU / GPU 3D |
+|---|---|---|
+| 1 | 34.6 / 9.6 / 17.9 % | 42.5 / 12.5 / 20.9 % |
+| 2 | 26.8 / 12.2 / 26.4 % | 40.9 / 11.8 / 20.4 % |
+| 3 | 19.0 / 16.5 / 28.9 % | 43.5 / 12.4 / 21.1 % |
+
+The desktop was mostly static, so fps reflects screen activity as well as capacity. The
+machine was also busy with builds. Read the numbers as a comparison, not absolutes.
+
+**Extra screens (Windows).** In the app, each device can show:
+- **Same as Screen N** (mirror).
+- **An extra screen**: the device becomes another monitor, with a size you pick, placed
+  left, right, above or below your main screen.
+- **Only this device**: your PC's own screens switch off while it casts.
+
+Extra screens use the free, signed
+[Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+(MIT licence). Install it once, with administrator approval, from its "Driver Only" package:
+
+```
+lowcast vdd install <folder with MttVDD.inf>
+lowcast vdd status
+lowcast vdd set 1920x1080@60 2560x1440@60   # two virtual screens, by hand
+lowcast displays                             # what --display accepts
+lowcast cast --display 2 --to "Living room TV"
+```
+
+Safety: "Only this device" is never saved as your display layout. It reverts after
+15 seconds unless you press Keep. It also reverts when the device disconnects, when you
+stop, or when the app closes. A crash or reboot also brings your screens back. When no
+device uses an extra screen, the virtual screens are taken off the desktop.
+
+Why not one driver for every platform: each OS has its own display-driver model.
+- Windows: IddCx (what this driver is).
+- macOS: only a private API (CGVirtualDisplay).
+- Linux: the compositor (GNOME/KDE virtual monitors over PipeWire) or a kernel module
+  (evdi).
+
+A custom Windows driver would only be worth it if measurements showed this one is a
+bottleneck. Capture and encode of a virtual screen goes through the same Desktop
+Duplication path as a real monitor.
+
 ## What was tested
 
 | Part | Status |
@@ -243,6 +295,10 @@ Also measured:
 | Android receiver on a Sony BRAVIA VU31 (Android 14), installed over network ADB | **pass:** compiled first time; discovered as `[TV] 3840x2160 @ 60 Hz` (real panel size, although Android's UI runs at 1080p); 1080p60 H.264 casting with PC sound, picture confirmed on the TV by the user; ping 16 ms, 0% lost; TV reported its Wi-Fi as 76% (−62 dBm), 144 Mbit/s link |
 | Same TV with "Match the receiver" (1080p screen upscaled to 4K) | works but only **24 fps**: 4K60 needs HEVC on this TV, Quick Sync's HEVC path failed on this laptop, and NVENC then scales on the CPU. Use "This PC's resolution" and let the TV scale |
 | Window app on macOS / Linux | **not run**; Linux network info is untested |
+| Shared encoding (`tests/share_live.rs`, real sessions to in-process receivers) | pass: 2 receivers on 1 encoder; late joiner gets a keyframe, the first receiver's largest gap 76 ms; receivers wanting H.264 and HEVC get separate encoders |
+| `lowcast-bench selftest` (the measuring tool checked against known input) and `run`/`scale` hard checks (handshake, parameter sets, SPS size = Start size, keyframes, no stall > 1 s, sender exits and leaves no FFmpeg behind) | pass |
+| Capturing a chosen display on any GPU (`--display`) | pass on the built-in display (Intel GPU, Quick Sync zero-copy) |
+| Extra screens with the Virtual Display Driver (`tests/extend_live.rs`) | written; **not yet run** (driver not installed on the test PC) |
 
 ## Known limitations
 
@@ -275,6 +331,11 @@ sender/src/app_theme.rs   window app look: colours, flat style, app icon (drawn 
 packaging/windows/install.ps1  per-user install with Start menu and desktop shortcuts
 sender/src/main.rs        command line: receiver picker, cast loop with reconnect
 sender/src/engine.rs      one cast session (shared by both front ends)
+sender/src/share.rs       one capture + encode shared by receivers that want the same stream
+sender/src/displays.rs    Windows displays: list, modes, arrange, temporary layouts, capture target
+sender/src/vdd.rs         Virtual Display Driver: install, settings, virtual monitors (Windows)
+sender/src/extend.rs      receivers as extra screens: create, size, place, "only this device"
+sender/src/bench.rs       lowcast-bench: fake receivers with hard checks, CPU/GPU load, scaling
 sender/src/link.rs        UDP link check: pinger and responder (unit tested)
 sender/src/netinfo.rs     this computer's Wi-Fi signal / Ethernet
 sender/src/plan.rs        resolution / codec / bitrate selection (unit tested)

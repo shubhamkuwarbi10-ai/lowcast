@@ -19,6 +19,13 @@ struct Cli {
 enum Cmd {
     /// Cast this screen (the default command)
     Cast(CastArgs),
+    /// List this PC's displays (what --display accepts)
+    Displays,
+    /// Virtual screens for extend mode (Windows, Virtual Display Driver)
+    Vdd {
+        #[command(subcommand)]
+        cmd: VddCmd,
+    },
     /// List receivers on the network
     List {
         #[arg(long, default_value_t = 3)]
@@ -53,11 +60,47 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum VddCmd {
+    /// Is the driver installed, and which virtual screens exist
+    Status,
+    /// Install the driver from an unpacked driver-only package (asks for administrator rights)
+    Install {
+        /// Folder holding MttVDD.inf
+        dir: std::path::PathBuf,
+        #[arg(long, hide = true)]
+        result: Option<std::path::PathBuf>,
+    },
+    /// Remove the driver and its virtual screens (asks for administrator rights)
+    Uninstall {
+        #[arg(long, hide = true)]
+        result: Option<std::path::PathBuf>,
+    },
+    /// Set the virtual screens, e.g. `set 1920x1080@60 2560x1440@60`; none = remove them all
+    Set {
+        #[arg(value_parser = parse_mode)]
+        modes: Vec<lowcast::vdd::VirtualMode>,
+    },
+    /// Render virtual screens on this GPU (name as `lowcast displays` shows it; none = default)
+    Gpu { name: Option<String> },
+}
+
+fn parse_mode(s: &str) -> Result<lowcast::vdd::VirtualMode, String> {
+    let (size, hz) = s.split_once('@').unwrap_or((s, "60"));
+    let (w, h) = parse_size(size)?;
+    let hz = hz.trim().parse().map_err(|_| format!("bad refresh rate in {s}"))?;
+    if !(1..=500).contains(&hz) || w < 640 || h < 480 || w > 7680 || h > 4320 {
+        return Err(format!("{s} is out of range (640x480 to 7680x4320, 1 to 500 Hz)"));
+    }
+    Ok(lowcast::vdd::VirtualMode { w, h, hz })
+}
+
 #[derive(Args, Clone, Default)]
 struct CastArgs {
-    /// Receiver name (or part of it), or an address like 192.168.1.20[:port]
+    /// Receiver name (or part of it), or an address like 192.168.1.20[:port].
+    /// Repeat to cast to several at once; they share one capture and encode when they can.
     #[arg(long)]
-    to: Option<String>,
+    to: Vec<String>,
     /// Frame rate (default: the receiver's refresh rate)
     #[arg(long)]
     fps: Option<u32>,
@@ -74,9 +117,17 @@ struct CastArgs {
     /// size and let the receiver scale, which needs less bandwidth)
     #[arg(long)]
     upscale: bool,
-    /// Monitor index (Windows: output index, macOS: screen index)
+    /// Monitor index (Windows: output index on the main GPU, macOS: screen index)
     #[arg(long, default_value_t = 0)]
     monitor: u32,
+    /// Windows: the display to cast, as `lowcast displays` lists it: its number, its name
+    /// (\\.\DISPLAY2 or DISPLAY2) or its id. Works for displays on any GPU, including
+    /// virtual ones.
+    #[arg(long)]
+    display: Option<String>,
+    /// Send nothing while the screen is still (saves encoder time and bandwidth)
+    #[arg(long)]
+    skip_static: bool,
     /// Only use encoders whose name contains this (nvenc, amf, qsv, vaapi, videotoolbox, x264)
     #[arg(long)]
     encoder: Option<String>,
@@ -124,6 +175,8 @@ fn main() {
     let res = match cli.cmd.unwrap_or(Cmd::Cast(CastArgs { ffmpeg: std::env::var("LOWCAST_FFMPEG").ok(), ..Default::default() })) {
         Cmd::Cast(a) => cast(a),
         Cmd::List { seconds } => list(seconds),
+        Cmd::Displays => displays(),
+        Cmd::Vdd { cmd } => vdd(cmd),
         Cmd::Receive { name, port, size, fps, output, audio_output, no_audio, ffplay, max_frames } => receiver::run(receiver::RecvArgs {
             name: name.unwrap_or_else(|| format!("{} (desktop)", hostname())),
             port,
@@ -139,6 +192,119 @@ fn main() {
     if let Err(e) = res {
         eprintln!("error: {e:#}");
         std::process::exit(1);
+    }
+}
+
+/// A display by number (1 = first in `lowcast displays`), GDI name or id.
+fn find_display(want: &str) -> Result<lowcast::displays::Display> {
+    let list = lowcast::displays::list()?;
+    let w = want.trim().trim_start_matches(r"\\.\").to_ascii_lowercase();
+    if let Ok(n) = w.parse::<usize>() {
+        if let Some(d) = list.get(n.wrapping_sub(1)) {
+            return Ok(d.clone());
+        }
+    }
+    list.iter()
+        .find(|d| d.id.eq_ignore_ascii_case(want.trim()) || d.gdi_name.trim_start_matches(r"\\.\").eq_ignore_ascii_case(&w))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no display \"{want}\"; run `lowcast displays` to see them"))
+}
+
+fn displays() -> Result<()> {
+    let list = lowcast::displays::list()?;
+    if list.is_empty() {
+        println!("No displays found (listing displays is supported on Windows).");
+    }
+    for (i, d) in list.iter().enumerate() {
+        let cap = d.capture.map(|c| format!("GPU {} output {}", c.adapter, c.output)).unwrap_or_else(|| "not capturable".into());
+        println!(
+            "{:>2}. {:<12} {:<22} {}x{} @ {:.0} Hz at ({}, {}){}{}  [{cap}]",
+            i + 1,
+            d.gdi_name.trim_start_matches(r"\\.\"),
+            d.name,
+            d.w,
+            d.h,
+            d.hz,
+            d.x,
+            d.y,
+            if d.primary { "  main" } else { "" },
+            if d.is_virtual { "  virtual" } else { "" },
+        );
+    }
+    for (i, name, _) in lowcast::displays::adapters() {
+        println!("GPU {i}: {name}");
+    }
+    Ok(())
+}
+
+fn vdd(cmd: VddCmd) -> Result<()> {
+    use lowcast::vdd;
+    // Install and uninstall need administrator rights: run this same command elevated (the
+    // user answers the Windows prompt) and pass its result back through a file.
+    fn elevated(args: &[&str], result: &Option<std::path::PathBuf>, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        if vdd::is_elevated() {
+            let r = f();
+            if let Some(p) = result {
+                std::fs::write(p, match &r { Ok(()) => "ok".to_string(), Err(e) => format!("{e:#}") })?;
+            }
+            return r;
+        }
+        let out = std::env::temp_dir().join(format!("lowcast-vdd-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let mut all: Vec<&str> = vec!["vdd"];
+        all.extend_from_slice(args);
+        let o = out.to_string_lossy().into_owned();
+        all.extend_from_slice(&["--result", &o]);
+        println!("Asking Windows for administrator rights...");
+        let code = vdd::run_elevated(&std::env::current_exe()?, &all)?;
+        let msg = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        match (code, msg.as_str()) {
+            (0, "ok") => Ok(()),
+            (_, "") => anyhow::bail!("the elevated step exited with code {code} and gave no result"),
+            (_, m) => anyhow::bail!("{m}"),
+        }
+    }
+    match cmd {
+        VddCmd::Status => {
+            match vdd::status() {
+                vdd::Status::NotSupported => println!("Virtual screens are not supported on this system."),
+                vdd::Status::NotInstalled => println!("Virtual Display Driver: not installed."),
+                vdd::Status::Installed { version, monitors } => {
+                    println!("Virtual Display Driver {}: {monitors} virtual screen(s).", version.as_deref().unwrap_or("(version unknown)"));
+                    println!("Settings: {}", vdd::settings_path().display());
+                }
+            }
+            for m in vdd::monitors().unwrap_or_default() {
+                println!("  {}. {} {}  {}", m.connector + 1, m.name, if m.active { "on" } else { "off (not part of the desktop)" }, m.id);
+            }
+            Ok(())
+        }
+        VddCmd::Install { dir, result } => {
+            let d = std::fs::canonicalize(&dir).unwrap_or(dir.clone());
+            let ds = d.to_string_lossy().into_owned();
+            elevated(&["install", &ds], &result, || vdd::install(&d))?;
+            println!("Installed. {:?}", vdd::status());
+            Ok(())
+        }
+        VddCmd::Uninstall { result } => {
+            elevated(&["uninstall"], &result, vdd::uninstall)?;
+            println!("Removed.");
+            Ok(())
+        }
+        VddCmd::Set { modes } => {
+            let ids = vdd::set_monitors(&modes)?;
+            println!("{} virtual screen(s) ready:", ids.len());
+            for id in ids {
+                println!("  {id}");
+            }
+            Ok(())
+        }
+        VddCmd::Gpu { name } => {
+            vdd::set_gpu(name.as_deref())?;
+            println!("Virtual screens now render on {}.", name.as_deref().unwrap_or("the default GPU"));
+            Ok(())
+        }
     }
 }
 
@@ -304,14 +470,22 @@ fn cast(a: CastArgs) -> Result<()> {
         audio_device: a.audio_device.clone(),
         burst_frames: a.burst_frames.unwrap_or(8),
         verbose: a.verbose,
+        target: match &a.display {
+            Some(d) => Some(find_display(d)?.capture.ok_or_else(|| anyhow::anyhow!("display {d} cannot be captured (not listed by DXGI)"))?),
+            None => None,
+        },
+        skip_static: a.skip_static,
     };
     print!("Detecting screen... ");
     std::io::stdout().flush()?;
     let src = capture::probe_source_size(&settings.capture_opts())?;
     println!("{}x{}", src.0, src.1);
 
+    if a.to.len() > 1 {
+        return cast_many(&a, settings, src);
+    }
     let input = stdin_lines();
-    let mut target = parse_target(&a.to);
+    let mut target = parse_target(&a.to.first().cloned());
     let mut preferred: Option<String> = None;
     let volume = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(100));
     loop {
@@ -350,6 +524,68 @@ fn cast(a: CastArgs) -> Result<()> {
             target = Target::Any;
         }
     }
+}
+
+/// Cast to several receivers at once: one thread per receiver, all in this process so
+/// receivers that want the same stream share a single capture and encoder.
+fn cast_many(a: &CastArgs, settings: Settings, src: (u32, u32)) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let quit = Arc::new(AtomicBool::new(false));
+    let volume = Arc::new(std::sync::atomic::AtomicU32::new(100));
+    let mut threads = Vec::new();
+    for to in &a.to {
+        let (target, quit, volume, settings, once) = (parse_target(&Some(to.clone())), quit.clone(), volume.clone(), settings.clone(), a.once);
+        threads.push(std::thread::spawn(move || {
+            let (_tx, none) = mpsc::channel::<String>(); // no picker here
+            let mut preferred = None;
+            while !quit.load(Ordering::Relaxed) {
+                let (name, addrs) = match resolve(&target, &none) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return,
+                    Err(e) => {
+                        println!("{e:#}");
+                        return;
+                    }
+                };
+                let mut n = 0u32;
+                let res = engine::session(&settings, src, &addrs, &mut preferred, &volume, &mut || quit.load(Ordering::Relaxed), &mut |ev| match ev {
+                    // One line every 5 s per receiver; a shared \r line would garble.
+                    Event::Stats(s) => {
+                        n += 1;
+                        if n % 5 == 0 {
+                            println!("  {name}: {:5.1} fps  {:6.2} Mbit/s  network wait {:3.0}%", s.fps, s.video_mbps + s.audio_mbps, s.net_wait_pct);
+                        }
+                    }
+                    Event::Casting { src, plan: p, encoder } => println!(
+                        "{name}: casting {}x{} -> {}x{} @ {} fps, {} via {encoder}, {:.1} Mbit/s",
+                        src.0, src.1, p.w, p.h, p.fps, p.codec.as_str(), p.kbps as f64 / 1000.0
+                    ),
+                    ev => print_event(&name, ev),
+                });
+                if let Err(e) = res {
+                    println!("Disconnected from {name}: {e:#}");
+                }
+                if once || quit.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }));
+    }
+    println!("Press Enter to stop casting to all of them.");
+    let input = stdin_lines();
+    while !threads.iter().all(|t| t.is_finished()) {
+        match input.recv_timeout(Duration::from_millis(100)) {
+            Ok(_) => quit.store(true, Ordering::Relaxed),
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(100)), // no terminal
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    Ok(())
 }
 
 fn print_event(name: &str, ev: Event) {

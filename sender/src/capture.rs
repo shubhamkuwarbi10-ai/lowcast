@@ -18,13 +18,18 @@ use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CaptureOpts {
     pub ffmpeg: String,
     pub monitor: u32,
     pub verbose: bool,
     /// Largest burst the encoder may produce, in frames' worth of bitrate.
     pub burst_frames: u32,
+    /// Windows: capture this display (any GPU) instead of `monitor` on the default GPU.
+    pub target: Option<crate::displays::CaptureTarget>,
+    /// Send nothing while the screen does not change (no duplicate frames). Saves encoder
+    /// time and bandwidth on idle screens, e.g. an extended display nobody is using.
+    pub skip_static: bool,
 }
 
 /// What we want the encoder to produce.
@@ -71,7 +76,7 @@ fn input_args(o: &CaptureOpts, fps: u32, mac_pix_fmt: &str) -> Vec<String> {
     if cfg!(windows) {
         // Desktop Duplication API: frames stay on the GPU as D3D11 textures.
         a.extend(s(["-f", "lavfi", "-i"]));
-        a.push(format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse=1", o.monitor));
+        a.push(format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse=1{}", o.monitor, if o.skip_static { ":dup_frames=0" } else { "" }));
     } else if cfg!(target_os = "macos") {
         a.extend(s(["-f", "avfoundation", "-capture_cursor", "1", "-framerate"]));
         a.push(fps.to_string());
@@ -188,11 +193,18 @@ fn candidates_for(o: &CaptureOpts, p: Plan, src: (u32, u32)) -> Vec<Candidate> {
         }
         let mut args = s(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         args.extend(pre);
-        args.extend(input);
         let vf: Vec<String> = vf.into_iter().filter(|f| !f.is_empty()).collect();
-        if !vf.is_empty() {
-            args.push("-vf".into());
-            args.push(vf.join(","));
+        match (cfg!(windows), o.target) {
+            // A chosen display: capture through a filter graph on its own GPU, with the
+            // other filters in the same graph (FFmpeg forbids -vf next to -filter_complex).
+            (true, Some(t)) => args.extend(crate::displays::ffmpeg_capture_graph(t, p.fps, o.skip_static, &vf)),
+            _ => {
+                args.extend(input);
+                if !vf.is_empty() {
+                    args.push("-vf".into());
+                    args.push(vf.join(","));
+                }
+            }
         }
         if tags {
             args.extend(bt709_tags());
@@ -262,7 +274,10 @@ pub fn candidates(o: &CaptureOpts, plans: &[Plan], src: (u32, u32), only_encoder
 /// Size of the captured screen in physical pixels, read from FFmpeg's stream info.
 pub fn probe_source_size(o: &CaptureOpts) -> Result<(u32, u32)> {
     let mut args = s(["-hide_banner", "-loglevel", "info", "-nostdin"]);
-    args.extend(input_args(o, 30, "nv12"));
+    match (cfg!(windows), o.target) {
+        (true, Some(t)) => args.extend(crate::displays::ffmpeg_capture_input(t, 30, false)),
+        _ => args.extend(input_args(o, 30, "nv12")),
+    }
     args.extend(s(["-frames:v", "1", "-f", "null", "-"]));
     let out = crate::command(&o.ffmpeg)
         .args(&args)
@@ -285,9 +300,22 @@ pub fn probe_source_size(o: &CaptureOpts) -> Result<(u32, u32)> {
     bail!("could not read the screen size from FFmpeg. Last output:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"))
 }
 
+/// Stops a pipeline's FFmpeg from another thread, e.g. while its reader is blocked
+/// waiting for a frame that a static screen will not produce.
+#[derive(Clone)]
+pub struct Killer(Arc<Mutex<Child>>);
+
+impl Killer {
+    pub fn kill(&self) {
+        let mut c = self.0.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
 /// A running FFmpeg capture+encode process.
 pub struct Pipeline {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     pub demux: FlvDemuxer<BufReader<ChildStdout>>,
     pub candidate: Candidate,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -297,12 +325,15 @@ impl Pipeline {
     pub fn last_errors(&self) -> String {
         self.stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
     }
+
+    pub fn killer(&self) -> Killer {
+        Killer(self.child.clone())
+    }
 }
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        Killer(self.child.clone()).kill();
     }
 }
 
@@ -335,7 +366,7 @@ fn spawn(o: &CaptureOpts, c: &Candidate) -> Result<Pipeline> {
         }
     });
     Ok(Pipeline {
-        child,
+        child: Arc::new(Mutex::new(child)),
         demux: FlvDemuxer::new(BufReader::with_capacity(1 << 20, stdout)),
         candidate: c.clone(),
         stderr_tail: tail,

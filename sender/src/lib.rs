@@ -4,13 +4,17 @@
 pub mod audio;
 pub mod capture;
 pub mod discovery;
+pub mod displays;
 pub mod engine;
+pub mod extend;
 pub mod flv;
 pub mod link;
 pub mod netinfo;
 pub mod plan;
 pub mod protocol;
 pub mod receiver;
+pub mod share;
+pub mod vdd;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;

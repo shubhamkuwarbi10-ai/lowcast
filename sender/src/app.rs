@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, RichText};
 use lowcast::capture::{self, Plan};
 use lowcast::discovery::{Devices, Watcher};
 use lowcast::engine::{self, Event, Settings, Stats};
+use lowcast::extend::{Extend, Want};
 use lowcast::link::{LinkStats, Prober};
 use lowcast::netinfo::{self, LocalNet};
 use lowcast::protocol::{Codec, DisplayInfo, NetKind, ReceiverStatus, DEFAULT_PORT};
@@ -68,6 +69,60 @@ impl Resolution {
     }
 }
 
+/// How a device shows this PC.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+enum Show {
+    /// The same picture as one of this PC's screens.
+    #[default]
+    Mirror,
+    /// Its own extra screen (a virtual monitor): drag windows onto it.
+    Extend,
+    /// The PC's own screens turn off while casting; the device is the only screen.
+    Only,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+enum Place {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+impl Place {
+    fn label(self) -> &'static str {
+        match self {
+            Place::Left => "Left of the main screen",
+            Place::Right => "Right of the main screen",
+            Place::Above => "Above the main screen",
+            Place::Below => "Below the main screen",
+        }
+    }
+    fn side(self) -> lowcast::displays::Side {
+        match self {
+            Place::Left => lowcast::displays::Side::Left,
+            Place::Right => lowcast::displays::Side::Right,
+            Place::Above => lowcast::displays::Side::Above,
+            Place::Below => lowcast::displays::Side::Below,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+struct DeviceDisplay {
+    show: Show,
+    place: Place,
+    /// Size of its virtual screen; None = the device's own resolution.
+    size: Option<(u32, u32)>,
+}
+
+impl Default for DeviceDisplay {
+    fn default() -> Self {
+        DeviceDisplay { show: Show::Mirror, place: Place::Right, size: None }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Prefs {
@@ -93,6 +148,8 @@ struct Prefs {
     volumes: HashMap<String, u32>,
     /// Devices whose sound is muted (the level is kept for unmuting).
     muted: Vec<String>,
+    /// How each device shows this PC, by device key. Missing = mirror.
+    displays: HashMap<String, DeviceDisplay>,
 }
 
 impl Prefs {
@@ -127,6 +184,7 @@ impl Default for Prefs {
             advanced: false,
             volumes: HashMap::new(),
             muted: Vec::new(),
+            displays: HashMap::new(),
         }
     }
 }
@@ -186,6 +244,10 @@ struct CastStatus {
     history: VecDeque<Stats>,
     error: Option<String>,
     attempts: u32,
+    /// Restarting only because its extra screen changed (not a connection problem).
+    screen_restart: bool,
+    /// What the cast waits for, e.g. its extra screen being set up.
+    note: Option<String>,
 }
 
 struct CastHandle {
@@ -196,11 +258,14 @@ struct CastHandle {
     started: Instant,
     /// Sound level 0-100; read by the audio sender for every chunk, so changes are instant.
     volume: Arc<AtomicU32>,
+    /// Shows its own extra screen (not a mirror of one of the PC's screens).
+    virtual_screen: bool,
     thread: Option<JoinHandle<()>>,
 }
 
 impl CastHandle {
-    fn start(device: Device, settings: Settings, volume: u32, devices: Devices, ctx: egui::Context) -> Self {
+    fn start(device: Device, settings: Settings, volume: u32, devices: Devices, screen: Option<Arc<Extend>>, ctx: egui::Context) -> Self {
+        let virtual_screen = screen.is_some();
         let stop = Arc::new(AtomicBool::new(false));
         let volume = Arc::new(AtomicU32::new(volume));
         let status = Arc::new(Mutex::new(CastStatus {
@@ -212,13 +277,15 @@ impl CastHandle {
             history: VecDeque::new(),
             error: None,
             attempts: 0,
+            screen_restart: false,
+            note: None,
         }));
         let (st, s2, d2, set2, v2) = (stop.clone(), status.clone(), device.clone(), settings.clone(), volume.clone());
         let thread = std::thread::Builder::new()
             .name("lowcast-cast".into())
-            .spawn(move || cast_loop(d2, set2, v2, devices, st, s2, ctx))
+            .spawn(move || cast_loop(d2, set2, v2, devices, screen, st, s2, ctx))
             .ok();
-        CastHandle { device, settings, stop, status, started: Instant::now(), volume, thread }
+        CastHandle { device, settings, stop, status, started: Instant::now(), volume, virtual_screen, thread }
     }
 
     fn status(&self) -> CastStatus {
@@ -238,19 +305,45 @@ impl Drop for CastHandle {
     }
 }
 
-fn cast_loop(device: Device, s: Settings, volume: Arc<AtomicU32>, devices: Devices, stop: Arc<AtomicBool>, status: Arc<Mutex<CastStatus>>, ctx: egui::Context) {
+#[allow(clippy::too_many_arguments)]
+fn cast_loop(device: Device, s: Settings, volume: Arc<AtomicU32>, devices: Devices, screen: Option<Arc<Extend>>, stop: Arc<AtomicBool>, status: Arc<Mutex<CastStatus>>, ctx: egui::Context) {
     let set = |f: &dyn Fn(&mut CastStatus)| {
         f(&mut status.lock().unwrap());
         ctx.request_repaint();
     };
     let mut preferred = None;
     let mut src = None;
+    let mut target = None;
+    let screen_gen = || screen.as_ref().map(|e| e.generation(&device.key)).unwrap_or(0);
     while !stop.load(Ordering::Relaxed) {
         set(&|c| {
             c.phase = Phase::Connecting;
             c.attempts += 1;
         });
+        let mut gen = 0;
         let result = (|| -> anyhow::Result<()> {
+            let mut s = s.clone();
+            // An extra screen: wait until it exists, then capture it.
+            if let Some(e) = &screen {
+                set(&|c| c.note = Some("Setting up the extra screen…".into()));
+                let a = loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    match e.assigned(&device.key) {
+                        Some(r) => break r,
+                        None => std::thread::sleep(Duration::from_millis(100)),
+                    }
+                };
+                set(&|c| c.note = None);
+                gen = screen_gen();
+                let a = a.map_err(|e| anyhow::anyhow!("extra screen: {e}"))?;
+                if target != Some(a.target) {
+                    target = Some(a.target);
+                    src = None;
+                }
+                s.target = target;
+            }
             let size = match src {
                 Some(s) => s,
                 None => *src.insert(capture::probe_source_size(&s.capture_opts())?),
@@ -261,7 +354,7 @@ fn cast_loop(device: Device, s: Settings, volume: Arc<AtomicU32>, devices: Devic
             } else {
                 devices.list().into_iter().find(|f| f.name == device.name).map(|f| f.addrs).unwrap_or_else(|| device.addrs.clone())
             };
-            engine::session(&s, size, &addrs, &mut preferred, &volume, &mut || stop.load(Ordering::Relaxed), &mut |ev| {
+            engine::session(&s, size, &addrs, &mut preferred, &volume, &mut || stop.load(Ordering::Relaxed) || screen_gen() != gen, &mut |ev| {
                 let mut c = status.lock().unwrap();
                 match ev {
                     Event::Connected { display, .. } => c.display = Some(display),
@@ -269,6 +362,7 @@ fn cast_loop(device: Device, s: Settings, volume: Arc<AtomicU32>, devices: Devic
                         c.sending = Some((src, plan, encoder));
                         c.phase = Phase::Casting;
                         c.error = None;
+                        c.screen_restart = false;
                     }
                     Event::Audio(a) => c.audio = Some(a),
                     Event::Stats(st) => {
@@ -286,6 +380,11 @@ fn cast_loop(device: Device, s: Settings, volume: Arc<AtomicU32>, devices: Devic
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        if result.is_ok() && screen.is_some() && screen_gen() != gen {
+            // Its screen was moved, resized or recreated: capture it again right away.
+            set(&|c| c.screen_restart = true);
+            continue;
+        }
         let msg = match result {
             Ok(()) => "the session ended".to_string(),
             Err(e) => format!("{e:#}"),
@@ -294,6 +393,8 @@ fn cast_loop(device: Device, s: Settings, volume: Arc<AtomicU32>, devices: Devic
             c.phase = Phase::Retrying;
             c.error = Some(msg.clone());
             c.stats = None;
+            c.screen_restart = false;
+            c.note = None;
         });
         // Screen size can change (display unplugged, resolution changed): probe again.
         src = None;
@@ -320,11 +421,17 @@ struct App {
     selected: Option<String>,
     add_text: String,
     add_error: Option<String>,
-    cast: Option<CastHandle>,
+    /// One per device being cast to (several at once is fine: devices showing the same
+    /// screen share one encoder).
+    casts: Vec<CastHandle>,
     /// Settings changed while casting: restart once they stop changing.
     changed_at: Option<Instant>,
     /// Devices already drawn, so new ones fade in.
     seen: HashSet<String>,
+    /// Virtual Display Driver state, checked in the background.
+    vdd: Arc<Mutex<lowcast::vdd::Status>>,
+    /// Receivers shown as extra screens.
+    extend: Arc<Extend>,
 }
 
 impl App {
@@ -353,10 +460,24 @@ impl App {
             screens: Arc::new(Mutex::new(None)),
             add_text: String::new(),
             add_error: None,
-            cast: None,
+            casts: Vec::new(),
             changed_at: None,
             seen: HashSet::new(),
+            vdd: Arc::new(Mutex::new(lowcast::vdd::status())),
+            extend: Extend::start(),
         };
+        {
+            let (v, ctx) = (app.vdd.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(4));
+                let s = lowcast::vdd::status();
+                let mut cur = v.lock().unwrap();
+                if *cur != s {
+                    *cur = s;
+                    ctx.request_repaint();
+                }
+            });
+        }
         app.find_ffmpeg();
         app.detect_screens(&cc.egui_ctx);
         app
@@ -381,7 +502,7 @@ impl App {
             // Windows/macOS number screens from 0; X11 captures the whole desktop as one.
             let max = if cfg!(target_os = "linux") { 1 } else { 6 };
             for i in 0..max {
-                let o = capture::CaptureOpts { ffmpeg: ff.clone(), monitor: i, verbose: false, burst_frames: 8 };
+                let o = capture::CaptureOpts { ffmpeg: ff.clone(), monitor: i, verbose: false, burst_frames: 8, target: None, skip_static: false };
                 match capture::probe_source_size(&o) {
                     Ok(s) => sizes.push(s),
                     Err(_) => break,
@@ -436,17 +557,68 @@ impl App {
             audio_device: None,
             burst_frames: p.burst_frames,
             verbose: false,
+            target: None,
+            skip_static: false,
         })
     }
 
     fn start_cast(&mut self, d: Device, ctx: &egui::Context) {
         let Some(s) = self.settings() else { return };
         let devices = self.watcher.as_ref().map(|w| w.devices.clone()).unwrap_or_default();
-        self.cast = None; // stops the previous session first
+        self.stop_cast(&d.key); // a running cast to this device stops first
         self.prefs.last_device = Some(d.key.clone());
         let vol = self.prefs.effective_volume(&d.key);
-        self.cast = Some(CastHandle::start(d, s, vol, devices, ctx.clone()));
+        let screen = (self.prefs.displays.get(&d.key).is_some_and(|dd| dd.show != Show::Mirror) && self.vdd_installed()).then(|| self.extend.clone());
+        self.casts.push(CastHandle::start(d, s, vol, devices, screen, ctx.clone()));
         self.changed_at = None;
+    }
+
+    fn vdd_installed(&self) -> bool {
+        matches!(*self.vdd.lock().unwrap(), lowcast::vdd::Status::Installed { .. })
+    }
+
+    /// Tell the screen manager which receivers are extra screens right now.
+    fn update_screens(&mut self) {
+        for k in self.extend.take_reverted() {
+            if let Some(dd) = self.prefs.displays.get_mut(&k) {
+                dd.show = Show::Extend;
+            }
+        }
+        let want = self
+            .casts
+            .iter()
+            .filter(|c| c.virtual_screen)
+            .filter_map(|c| {
+                let st = c.status();
+                if st.phase == Phase::Stopped {
+                    return None;
+                }
+                let dd = self.prefs.displays.get(&c.device.key).copied().unwrap_or_default();
+                let (w, h, hz) = match (dd.size, c.device.display) {
+                    (Some((w, h)), d) => (w, h, d.map(|d| d.2).unwrap_or(60)),
+                    (None, Some((w, h, hz))) => (w.max(h), w.min(h), hz),
+                    (None, None) => (1920, 1080, 60),
+                };
+                Some(Want {
+                    key: c.device.key.clone(),
+                    mode: lowcast::vdd::VirtualMode { w, h, hz: if (24..=240).contains(&hz) { hz } else { 60 } },
+                    side: dd.place.side(),
+                    // The PC's screens stay off only while the device is really showing the
+                    // picture: a dropped connection gives them back.
+                    only: dd.show == Show::Only && (st.phase == Phase::Casting || st.screen_restart),
+                })
+            })
+            .collect();
+        self.extend.set(want);
+    }
+
+    fn stop_cast(&mut self, key: &str) {
+        self.casts.retain(|c| c.device.key != key);
+    }
+
+    /// The running cast to this device, if any.
+    fn cast_to(&self, key: &str) -> Option<&CastHandle> {
+        self.casts.iter().find(|c| c.device.key == key && c.status().phase != Phase::Stopped)
     }
 }
 
@@ -601,13 +773,13 @@ impl eframe::App for App {
         // Link stats and network status change without events: refresh twice a second.
         ctx.request_repaint_after(Duration::from_millis(500));
         // The "live" dots breathe: about 30 redraws a second, only while casting.
-        if self.cast.as_ref().is_some_and(|c| c.status().phase == Phase::Casting) {
+        if self.casts.iter().any(|c| c.status().phase == Phase::Casting) {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         let devices = self.devices();
         // A cast measures the screen each time it connects; keep the Screen list in step
         // (resolution changed or a display unplugged since the app started).
-        if let Some(c) = &self.cast {
+        for c in self.casts.iter().filter(|c| !c.virtual_screen) {
             if let Some((src, _, _)) = c.status().sending {
                 if let Some(list) = self.screens.lock().unwrap().as_mut() {
                     if let Some(slot) = list.get_mut(c.settings.monitor as usize) {
@@ -622,19 +794,40 @@ impl eframe::App for App {
         let prober = self.prober.clone();
         let link = move |d: &Device| -> Option<LinkStats> { prober.as_ref().zip(d.ping_addr()).and_then(|(p, a)| p.stats(&a)) };
 
+        // Stopped casts (their device vanished and the user left it) are dropped.
+        self.casts.retain(|c| c.status().phase != Phase::Stopped);
+        self.update_screens();
         // Settings edited while casting: restart with them after a short pause.
-        if let (Some(c), Some(s)) = (&self.cast, self.settings()) {
-            if c.settings != s {
-                let t = *self.changed_at.get_or_insert_with(Instant::now);
-                if t.elapsed() > Duration::from_millis(800) && c.status().phase != Phase::Stopped {
-                    let d = c.device.clone();
+        if let Some(s) = self.settings() {
+            let stale: Vec<Device> = self.casts.iter().filter(|c| c.settings != s).map(|c| c.device.clone()).collect();
+            if stale.is_empty() {
+                self.changed_at = None;
+            } else if self.changed_at.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(800) {
+                for d in stale {
                     self.start_cast(d, ctx);
                 }
-            } else {
-                self.changed_at = None;
             }
         }
 
+        // "Only this device" switched the PC's screens off: keep it, or it reverts by itself.
+        if let Some(left) = self.extend.only_countdown() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            egui::Panel::top("keep").show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Your PC's screens are off. Keep it this way? Going back in {} s.", left.as_secs() + 1)).color(theme::WARN).strong());
+                    if ui.button("Keep").clicked() {
+                        self.extend.keep();
+                    }
+                    if ui.button("Go back now").clicked() {
+                        for dd in self.prefs.displays.values_mut().filter(|dd| dd.show == Show::Only) {
+                            dd.show = Show::Extend;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            });
+        }
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -718,7 +911,8 @@ impl eframe::App for App {
                 ui.colored_label(theme::BAD, format!("Automatic discovery is off: {e}"));
             }
             ui.add_space(4.0);
-            let casting_key = self.cast.as_ref().filter(|c| c.status().phase != Phase::Stopped).map(|c| c.device.key.clone());
+            let casting: Vec<String> = self.casts.iter().filter(|c| c.status().phase != Phase::Stopped).map(|c| c.device.key.clone()).collect();
+            let mut toggle: Option<Device> = None;
             let mut remove = None;
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 90.0).show(ui, |ui| {
                 if devices.is_empty() {
@@ -750,7 +944,7 @@ impl eframe::App for App {
                                         if ui.selectable_label(sel, RichText::new(&d.name).strong()).clicked() {
                                             self.selected = Some(d.key.clone());
                                         }
-                                        if casting_key.as_deref() == Some(d.key.as_str()) {
+                                        if casting.contains(&d.key) {
                                             pulse_dot(ui, theme::GOOD, true);
                                             ui.label(RichText::new("CASTING").color(theme::GOOD).small().strong());
                                         } else if l.as_ref().and_then(|l| l.remote.as_ref()).is_some_and(|r| r.busy) {
@@ -769,6 +963,14 @@ impl eframe::App for App {
                                     }
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    // Each device casts on its own: several can run at once.
+                                    let on = casting.contains(&d.key);
+                                    let b = egui::Button::new(RichText::new(if on { "Stop" } else { "Cast" }).color(Color32::WHITE))
+                                        .fill(if on { theme::BAD } else { theme::ACCENT })
+                                        .min_size(egui::vec2(52.0, 24.0));
+                                    if ui.add_enabled(self.ffmpeg.is_some(), b).clicked() {
+                                        toggle = Some(d.clone());
+                                    }
                                     if d.manual && ui.small_button("Remove").clicked() {
                                         remove = Some(d.key.clone());
                                     }
@@ -797,12 +999,19 @@ impl eframe::App for App {
                         self.selected = Some(d.key.clone());
                     }
                     if resp.double_clicked() && self.ffmpeg.is_some() {
-                        self.selected = Some(d.key.clone());
-                        self.start_cast(d.clone(), ctx);
+                        toggle = Some(d.clone());
                     }
                     ui.add_space(2.0);
                 }
             });
+            if let Some(d) = toggle {
+                self.selected = Some(d.key.clone());
+                if casting.contains(&d.key) {
+                    self.stop_cast(&d.key);
+                } else {
+                    self.start_cast(d, ctx);
+                }
+            }
             if let Some(k) = remove {
                 self.prefs.manual.retain(|m| parse_addr(m).map(|a| a.to_string()) != Some(k.clone()));
             }
@@ -835,7 +1044,7 @@ impl eframe::App for App {
                 let sel = devices.iter().find(|d| Some(&d.key) == self.selected.as_ref()).cloned();
                 self.cast_controls(ui, ctx, sel.as_ref());
                 ui.add_space(10.0);
-                self.status_panel(ui, &link);
+                self.status_panel(ui, sel.as_ref(), &link);
                 ui.add_space(10.0);
                 self.settings_panel(ui, ctx, sel.as_ref());
             });
@@ -845,45 +1054,109 @@ impl eframe::App for App {
 
 impl App {
     fn cast_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sel: Option<&Device>) {
-        let active = self.cast.as_ref().filter(|c| c.status().phase != Phase::Stopped).map(|c| c.device.clone());
+        let n = self.casts.len();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            match (&active, sel) {
-                (Some(a), Some(s)) if a.key != s.key => {
-                    ui.heading(format!("Casting to {}", a.name));
-                }
-                (Some(a), _) => {
-                    ui.heading(format!("Casting to {}", a.name));
-                }
-                (None, Some(s)) => {
-                    ui.heading(&s.name);
-                }
-                (None, None) => {
-                    ui.heading("Pick a device on the left");
-                }
-            }
+            match sel {
+                Some(s) => ui.heading(&s.name),
+                None if n > 0 => ui.heading(format!("Casting to {n} device{}", if n == 1 { "" } else { "s" })),
+                None => ui.heading("Pick a device on the left"),
+            };
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let big = |t: &str, fill: Color32| egui::Button::new(RichText::new(t).size(17.0).color(Color32::WHITE)).fill(fill).min_size(egui::vec2(170.0, 36.0));
             let can = self.ffmpeg.is_some();
             if let Some(s) = sel {
-                let same = active.as_ref().is_some_and(|a| a.key == s.key);
-                if !same {
-                    let label = if active.is_some() { format!("Switch to {}", s.name) } else { format!("Cast to {}", s.name) };
-                    if ui.add_enabled(can, big(&label, theme::ACCENT)).clicked() {
-                        self.start_cast(s.clone(), ctx);
+                if self.cast_to(&s.key).is_some() {
+                    if ui.add(big(&format!("Stop casting to {}", s.name), theme::BAD)).clicked() {
+                        self.stop_cast(&s.key);
                     }
+                } else if ui.add_enabled(can, big(&format!("Cast to {}", s.name), theme::ACCENT)).clicked() {
+                    self.start_cast(s.clone(), ctx);
                 }
             }
-            if active.is_some() && ui.add(big("Stop casting", theme::BAD)).clicked() {
-                self.cast = None;
+            if n > 1 && ui.add(big("Stop all", theme::BAD)).clicked() {
+                self.casts.clear();
             }
         });
-        // Volume for the device being cast to, else the one picked; remembered per device.
-        if let Some(d) = active.or_else(|| sel.cloned()) {
+        if n > 0 {
+            let names: Vec<String> = self.casts.iter().map(|c| c.device.name.clone()).collect();
+            ui.label(RichText::new(format!("Casting to: {}", names.join(", "))).weak().small());
+        }
+        // Volume and how the picked device shows this PC; remembered per device.
+        if let Some(d) = sel {
             ui.add_space(8.0);
-            self.volume_row(ui, &d);
+            self.volume_row(ui, d);
+            ui.add_space(8.0);
+            self.display_row(ui, ctx, d);
+        }
+    }
+
+    fn display_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, d: &Device) {
+        use lowcast::vdd::Status;
+        let before = self.prefs.displays.get(&d.key).copied().unwrap_or_default();
+        let mut dd = before;
+        let vdd = self.vdd.lock().unwrap().clone();
+        let virtual_ok = matches!(vdd, Status::Installed { .. });
+        ui.horizontal(|ui| {
+            ui.label("Show on this device");
+            ui.radio_value(&mut dd.show, Show::Mirror, format!("Same as Screen {}", self.prefs.monitor + 1))
+                .on_hover_text("Mirror: the device shows the same picture as that screen.");
+            ui.add_enabled_ui(virtual_ok, |ui| {
+                ui.radio_value(&mut dd.show, Show::Extend, "An extra screen")
+                    .on_hover_text("Extend: the device becomes another monitor. Drag windows onto it.");
+                ui.radio_value(&mut dd.show, Show::Only, "Only this device")
+                    .on_hover_text("This PC's own screens switch off while casting; they come back when you stop.");
+            });
+        });
+        match vdd {
+            Status::NotSupported => {
+                ui.label(RichText::new("Extra screens work on Windows for now.").weak().small());
+            }
+            Status::NotInstalled => {
+                ui.label(RichText::new("Extra screens need the free Virtual Display Driver (installed once, with administrator approval).").weak().small());
+            }
+            Status::Installed { .. } => {}
+        }
+        if dd.show != Show::Mirror {
+            ui.horizontal(|ui| {
+                ui.label("Screen size");
+                let own = d.display.map(|(w, h, _)| (w.max(h), w.min(h)));
+                let name = |sz: Option<(u32, u32)>| match (sz, own) {
+                    (None, Some((w, h))) => format!("The device's own ({w}×{h})"),
+                    (None, None) => "The device's own".to_string(),
+                    (Some((w, h)), _) => format!("{w}×{h}"),
+                };
+                egui::ComboBox::from_id_salt(("vsize", &d.key)).selected_text(name(dd.size)).show_ui(ui, |ui| {
+                    for sz in [None, Some((3840, 2160)), Some((2560, 1440)), Some((1920, 1080)), Some((1280, 720))] {
+                        ui.selectable_value(&mut dd.size, sz, name(sz));
+                    }
+                });
+                if dd.show == Show::Extend {
+                    egui::ComboBox::from_id_salt(("vplace", &d.key)).selected_text(dd.place.label()).show_ui(ui, |ui| {
+                        for p in [Place::Right, Place::Left, Place::Above, Place::Below] {
+                            ui.selectable_value(&mut dd.place, p, p.label());
+                        }
+                    });
+                    if ui.button("Arrange in Windows").on_hover_text("Open Windows display settings to drag the screens around").clicked() {
+                        let _ = lowcast::command("cmd").args(["/C", "start", "ms-settings:display"]).spawn();
+                    }
+                }
+            });
+            if dd.show == Show::Only {
+                ui.label(
+                    RichText::new("Your PC's screen switches off while casting. It comes back when you stop, if the connection drops, or after 15 s unless you press Keep.")
+                        .color(theme::WARN)
+                        .small(),
+                );
+            }
+        }
+        if dd != before {
+            self.prefs.displays.insert(d.key.clone(), dd);
+            if self.cast_to(&d.key).is_some() {
+                self.start_cast(d.clone(), ctx);
+            }
         }
     }
 
@@ -908,13 +1181,19 @@ impl App {
                 }
             }
         });
-        if let Some(c) = self.cast.as_ref().filter(|c| c.device.key == d.key) {
+        if let Some(c) = self.casts.iter().find(|c| c.device.key == d.key) {
             c.volume.store(self.prefs.effective_volume(&d.key), Ordering::Relaxed);
         }
     }
 
-    fn status_panel(&self, ui: &mut egui::Ui, link: &dyn Fn(&Device) -> Option<LinkStats>) {
-        let Some(c) = &self.cast else { return };
+    /// Live status of the picked device's cast (or the only cast).
+    fn status_panel(&self, ui: &mut egui::Ui, sel: Option<&Device>, link: &dyn Fn(&Device) -> Option<LinkStats>) {
+        let c = match sel {
+            Some(d) => self.casts.iter().find(|c| c.device.key == d.key),
+            None if self.casts.len() == 1 => self.casts.first(),
+            None => None,
+        };
+        let Some(c) = c else { return };
         let st = c.status();
         if st.phase == Phase::Stopped {
             return;
@@ -928,8 +1207,10 @@ impl App {
         });
         let shown = ui.ctx().animate_bool_with_time(id, !first, 0.3);
         ui.add_space((1.0 - shown) * 14.0);
+        let note = st.note.clone();
         let (txt, color) = match st.phase {
-            Phase::Starting | Phase::Connecting if st.attempts <= 1 => ("Connecting…", theme::WARN),
+            Phase::Starting | Phase::Connecting if note.is_some() => (note.as_deref().unwrap_or_default(), theme::WARN),
+            Phase::Starting | Phase::Connecting if st.attempts <= 1 || st.screen_restart => ("Connecting…", theme::WARN),
             Phase::Starting | Phase::Connecting => ("Reconnecting…", theme::WARN),
             Phase::Casting => ("Live", theme::GOOD),
             Phase::Retrying => ("Connection lost, retrying…", theme::BAD),
@@ -1040,7 +1321,7 @@ impl App {
 
     fn settings_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sel: Option<&Device>) {
         theme::heading(ui, "Settings");
-        if self.cast.is_some() {
+        if !self.casts.is_empty() {
             ui.label(RichText::new("Changes apply to the running cast after a second (it restarts briefly).").weak().small());
         }
         ui.add_space(4.0);
@@ -1191,11 +1472,13 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         // On exit, wait for the cast thread so FFmpeg is stopped before the process ends.
-        if let Some(mut c) = self.cast.take() {
+        for mut c in self.casts.drain(..) {
             c.stop.store(true, Ordering::Relaxed);
             if let Some(t) = c.thread.take() {
                 let _ = t.join();
             }
         }
+        // Then give the PC its screens back and take the extra ones away.
+        self.extend.shutdown();
     }
 }

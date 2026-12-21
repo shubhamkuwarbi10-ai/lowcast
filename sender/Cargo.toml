@@ -26,6 +26,11 @@ path = "src/main.rs"
 name = "lowcast-app"
 path = "src/app.rs"
 
+# Automated checks: fake receivers + measured frame rate, data rate, CPU and GPU load.
+[[bin]]
+name = "lowcast-bench"
+path = "src/bench.rs"
+
 [profile.release]
 opt-level = 3
 lto = true
@@ -35,4 +40,25 @@ codegen-units = 1
 [target.'cfg(windows)'.dependencies]
 cpal = "0.15"
 # This PC's Wi-Fi signal and link type (the same WinRT API as the taskbar's Wi-Fi icon).
-windows = { version = "0.61", features = ["Networking_Connectivity", "Foundation"] }
+# Plus display configuration (CCD), Desktop Duplication output mapping (DXGI), driver install
+# (SetupAPI), and CPU/GPU load measurement for the benchmark (process times, PDH counters).
+windows = { version = "0.61", features = [
+    "Networking_Connectivity",
+    "Foundation",
+    "Win32_Foundation",
+    "Win32_Devices_Display",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
