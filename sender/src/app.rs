@@ -1,0 +1,987 @@
+//! LowCast window app: device list with link quality, cast settings, live status.
+//! The casting itself is the same engine the command-line program uses.
+
+// No console window behind the app on Windows (release builds; debug keeps it for logs).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use eframe::egui::{self, Color32, RichText};
+use lowcast::capture::{self, Plan};
+use lowcast::discovery::{Devices, Watcher};
+use lowcast::engine::{self, Event, Settings, Stats};
+use lowcast::link::{LinkStats, Prober};
+use lowcast::netinfo::{self, LocalNet};
+use lowcast::protocol::{Codec, DisplayInfo, NetKind, ReceiverStatus, DEFAULT_PORT};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("LowCast")
+            .with_inner_size([980.0, 660.0])
+            .with_min_inner_size([760.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native("LowCast", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+// ---------- remembered choices ----------
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+enum Resolution {
+    /// Scale up or down to fill the receiver's screen.
+    MatchReceiver,
+    /// Never scale up (scale down only if the receiver is smaller).
+    NoUpscale,
+    Max1080,
+    Max720,
+}
+
+impl Resolution {
+    fn label(self) -> &'static str {
+        match self {
+            Resolution::MatchReceiver => "Match the receiver (scale up or down)",
+            Resolution::NoUpscale => "This PC's resolution (never scale up)",
+            Resolution::Max1080 => "At most 1080p",
+            Resolution::Max720 => "At most 720p (weak Wi-Fi)",
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Prefs {
+    monitor: u32,
+    resolution: Resolution,
+    /// 0 = the receiver's refresh rate.
+    fps: u32,
+    auto_bitrate: bool,
+    mbps: f32,
+    /// "", "h264" or "hevc".
+    codec: String,
+    /// "" = automatic, else part of an encoder name (nvenc, qsv, amf, x264...).
+    encoder: String,
+    audio: bool,
+    burst_frames: u32,
+    ffmpeg: String,
+    /// Receivers added by address (not found automatically).
+    manual: Vec<String>,
+    last_device: Option<String>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            monitor: 0,
+            resolution: Resolution::MatchReceiver,
+            fps: 0,
+            auto_bitrate: true,
+            mbps: 20.0,
+            codec: String::new(),
+            encoder: String::new(),
+            audio: true,
+            burst_frames: 8,
+            ffmpeg: String::new(),
+            manual: Vec::new(),
+            last_device: None,
+        }
+    }
+}
+
+// ---------- devices ----------
+
+#[derive(Clone, Debug, PartialEq)]
+struct Device {
+    /// Stable id: the receiver's name, or "ip:port" for one added by hand.
+    key: String,
+    name: String,
+    kind: String,
+    display: Option<(u32, u32, u32)>,
+    addrs: Vec<SocketAddr>,
+    manual: bool,
+}
+
+impl Device {
+    /// Short type label, drawn as a badge (the bundled font has no device emoji).
+    fn badge(&self) -> &'static str {
+        match self.kind.as_str() {
+            "tv" => "TV",
+            "phone" => "PHONE",
+            "tablet" => "TABLET",
+            "pc" => "PC",
+            _ => "DEVICE",
+        }
+    }
+    fn ping_addr(&self) -> Option<SocketAddr> {
+        self.addrs.iter().copied().find(|a| a.is_ipv4())
+    }
+}
+
+fn parse_addr(t: &str) -> Option<SocketAddr> {
+    let t = t.trim();
+    t.parse::<SocketAddr>().ok().or_else(|| t.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, DEFAULT_PORT)))
+}
+
+// ---------- a running cast ----------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    Starting,
+    Connecting,
+    Casting,
+    Retrying,
+    Stopped,
+}
+
+#[derive(Clone)]
+struct CastStatus {
+    phase: Phase,
+    display: Option<DisplayInfo>,
+    sending: Option<((u32, u32), Plan, String)>,
+    audio: Option<Result<String, String>>,
+    stats: Option<Stats>,
+    history: VecDeque<Stats>,
+    error: Option<String>,
+    attempts: u32,
+}
+
+struct CastHandle {
+    device: Device,
+    settings: Settings,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<CastStatus>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CastHandle {
+    fn start(device: Device, settings: Settings, devices: Devices, ctx: egui::Context) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(CastStatus {
+            phase: Phase::Starting,
+            display: None,
+            sending: None,
+            audio: None,
+            stats: None,
+            history: VecDeque::new(),
+            error: None,
+            attempts: 0,
+        }));
+        let (st, s2, d2, set2) = (stop.clone(), status.clone(), device.clone(), settings.clone());
+        let thread = std::thread::Builder::new()
+            .name("lowcast-cast".into())
+            .spawn(move || cast_loop(d2, set2, devices, st, s2, ctx))
+            .ok();
+        CastHandle { device, settings, stop, status, thread }
+    }
+
+    fn status(&self) -> CastStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+}
+
+impl Drop for CastHandle {
+    fn drop(&mut self) {
+        // The session checks the flag every frame and then stops FFmpeg. Wait for that off
+        // the UI thread: connecting can take a few seconds to time out.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            std::thread::spawn(move || t.join());
+        }
+    }
+}
+
+fn cast_loop(device: Device, s: Settings, devices: Devices, stop: Arc<AtomicBool>, status: Arc<Mutex<CastStatus>>, ctx: egui::Context) {
+    let set = |f: &dyn Fn(&mut CastStatus)| {
+        f(&mut status.lock().unwrap());
+        ctx.request_repaint();
+    };
+    let mut preferred = None;
+    let mut src = None;
+    while !stop.load(Ordering::Relaxed) {
+        set(&|c| {
+            c.phase = Phase::Connecting;
+            c.attempts += 1;
+        });
+        let result = (|| -> anyhow::Result<()> {
+            let size = match src {
+                Some(s) => s,
+                None => *src.insert(capture::probe_source_size(&s.capture_opts())?),
+            };
+            // Look the receiver up again: its address may have changed since it was listed.
+            let addrs = if device.manual {
+                device.addrs.clone()
+            } else {
+                devices.list().into_iter().find(|f| f.name == device.name).map(|f| f.addrs).unwrap_or_else(|| device.addrs.clone())
+            };
+            engine::session(&s, size, &addrs, &mut preferred, &mut || stop.load(Ordering::Relaxed), &mut |ev| {
+                let mut c = status.lock().unwrap();
+                match ev {
+                    Event::Connected { display, .. } => c.display = Some(display),
+                    Event::Casting { src, plan, encoder } => {
+                        c.sending = Some((src, plan, encoder));
+                        c.phase = Phase::Casting;
+                        c.error = None;
+                    }
+                    Event::Audio(a) => c.audio = Some(a),
+                    Event::Stats(st) => {
+                        c.stats = Some(st);
+                        if c.history.len() >= 60 {
+                            c.history.pop_front();
+                        }
+                        c.history.push_back(st);
+                    }
+                }
+                drop(c);
+                ctx.request_repaint();
+            })
+        })();
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let msg = match result {
+            Ok(()) => "the session ended".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        set(&|c| {
+            c.phase = Phase::Retrying;
+            c.error = Some(msg.clone());
+            c.stats = None;
+        });
+        // Screen size can change (display unplugged, resolution changed): probe again.
+        src = None;
+        for _ in 0..15 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    set(&|c| c.phase = Phase::Stopped);
+}
+
+// ---------- the app ----------
+
+struct App {
+    prefs: Prefs,
+    ffmpeg: Option<String>,
+    watcher: Result<Watcher, String>,
+    prober: Option<Prober>,
+    local_net: Arc<Mutex<Option<LocalNet>>>,
+    /// Screen sizes by monitor index; None while detecting.
+    screens: Arc<Mutex<Option<Vec<(u32, u32)>>>>,
+    selected: Option<String>,
+    add_text: String,
+    add_error: Option<String>,
+    cast: Option<CastHandle>,
+    /// Settings changed while casting: restart once they stop changing.
+    changed_at: Option<Instant>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let ctx = cc.egui_ctx.clone();
+        let watcher = Watcher::start(move || ctx.request_repaint()).map_err(|e| format!("{e:#}"));
+
+        let local_net = Arc::new(Mutex::new(None));
+        let (ln, ctx) = (local_net.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || loop {
+            let n = netinfo::local();
+            *ln.lock().unwrap() = Some(n);
+            ctx.request_repaint();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+
+        let mut app = App {
+            selected: prefs.last_device.clone(),
+            ffmpeg: None,
+            prefs,
+            watcher,
+            prober: Prober::start().ok(),
+            local_net,
+            screens: Arc::new(Mutex::new(None)),
+            add_text: String::new(),
+            add_error: None,
+            cast: None,
+            changed_at: None,
+        };
+        app.find_ffmpeg();
+        app.detect_screens(&cc.egui_ctx);
+        app
+    }
+
+    fn find_ffmpeg(&mut self) {
+        let given = self.prefs.ffmpeg.trim();
+        self.ffmpeg = if !given.is_empty() {
+            std::path::Path::new(given).is_file().then(|| given.to_string())
+        } else {
+            lowcast::find_tool("ffmpeg").map(|p| p.to_string_lossy().into_owned())
+        };
+    }
+
+    /// Ask FFmpeg for each monitor's size (about half a second each).
+    fn detect_screens(&self, ctx: &egui::Context) {
+        let Some(ff) = self.ffmpeg.clone() else { return };
+        let (out, ctx) = (self.screens.clone(), ctx.clone());
+        *out.lock().unwrap() = None;
+        std::thread::spawn(move || {
+            let mut sizes = Vec::new();
+            // Windows/macOS number screens from 0; X11 captures the whole desktop as one.
+            let max = if cfg!(target_os = "linux") { 1 } else { 6 };
+            for i in 0..max {
+                let o = capture::CaptureOpts { ffmpeg: ff.clone(), monitor: i, verbose: false, burst_frames: 8 };
+                match capture::probe_source_size(&o) {
+                    Ok(s) => sizes.push(s),
+                    Err(_) => break,
+                }
+            }
+            *out.lock().unwrap() = Some(sizes);
+            ctx.request_repaint();
+        });
+    }
+
+    fn devices(&self) -> Vec<Device> {
+        let mut v: Vec<Device> = match &self.watcher {
+            Ok(w) => w
+                .devices
+                .list()
+                .into_iter()
+                .map(|f| Device { key: f.name.clone(), name: f.name, kind: f.kind, display: f.display, addrs: f.addrs, manual: false })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        for m in &self.prefs.manual {
+            let Some(a) = parse_addr(m) else { continue };
+            // Already found automatically under its name? Then skip the manual entry.
+            if v.iter().any(|d| d.addrs.contains(&a)) {
+                continue;
+            }
+            v.push(Device { key: a.to_string(), name: a.ip().to_string(), kind: String::new(), display: None, addrs: vec![a], manual: true });
+        }
+        v
+    }
+
+    fn settings(&self) -> Option<Settings> {
+        let p = &self.prefs;
+        Some(Settings {
+            ffmpeg: self.ffmpeg.clone()?,
+            monitor: p.monitor,
+            fps: (p.fps > 0).then_some(p.fps),
+            kbps: (!p.auto_bitrate).then_some((p.mbps * 1000.0) as u32),
+            codec: match p.codec.as_str() {
+                "h264" => Some(Codec::H264),
+                "hevc" => Some(Codec::Hevc),
+                _ => None,
+            },
+            max_size: match p.resolution {
+                Resolution::Max1080 => Some((1920, 1080)),
+                Resolution::Max720 => Some((1280, 720)),
+                _ => None,
+            },
+            upscale: p.resolution == Resolution::MatchReceiver,
+            encoder: (!p.encoder.is_empty()).then(|| p.encoder.clone()),
+            audio: p.audio,
+            audio_device: None,
+            burst_frames: p.burst_frames,
+            verbose: false,
+        })
+    }
+
+    fn start_cast(&mut self, d: Device, ctx: &egui::Context) {
+        let Some(s) = self.settings() else { return };
+        let devices = self.watcher.as_ref().map(|w| w.devices.clone()).unwrap_or_default();
+        self.cast = None; // stops the previous session first
+        self.prefs.last_device = Some(d.key.clone());
+        self.cast = Some(CastHandle::start(d, s, devices, ctx.clone()));
+        self.changed_at = None;
+    }
+}
+
+// ---------- small widgets ----------
+
+fn badge(ui: &mut egui::Ui, text: &str) {
+    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), Color32::WHITE);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(58.0, 22.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(70, 110, 170));
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
+}
+
+/// Four signal bars; None = unknown (grey).
+fn bars(ui: &mut egui::Ui, n: Option<u8>) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 14.0), egui::Sense::hover());
+    let color = match n {
+        Some(4) => Color32::from_rgb(60, 180, 90),
+        Some(3) => Color32::from_rgb(120, 190, 70),
+        Some(2) => Color32::from_rgb(220, 170, 40),
+        Some(_) => Color32::from_rgb(220, 80, 60),
+        None => Color32::GRAY,
+    };
+    let off = ui.visuals().widgets.inactive.bg_fill;
+    for i in 0..4u8 {
+        let h = 4.0 + 3.3 * i as f32;
+        let x = rect.left() + i as f32 * 5.5;
+        let r = egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + 4.0, rect.bottom()));
+        let on = n.is_some_and(|n| i < n);
+        ui.painter().rect_filled(r, 1.0, if on { color } else { off });
+    }
+    resp
+}
+
+fn net_text(kind: NetKind, wifi: &Option<lowcast::protocol::WifiInfo>) -> String {
+    match kind {
+        NetKind::Ethernet => "Ethernet (wired)".into(),
+        NetKind::Wifi => {
+            let mut t = "Wi-Fi".to_string();
+            if let Some(w) = wifi {
+                if let Some(p) = w.signal_pct {
+                    t += &format!(" {p}%");
+                }
+                if let Some(d) = w.rssi_dbm {
+                    t += &format!(" ({d} dBm)");
+                }
+                if let Some(m) = w.link_mbps {
+                    t += &format!(", {m} Mbit/s link");
+                }
+            }
+            t
+        }
+        NetKind::Unknown => "network type unknown".into(),
+    }
+}
+
+fn link_text(l: &Option<LinkStats>) -> String {
+    match l {
+        Some(l) if l.answers => format!("{:.0} ms · {:.0}% lost", l.rtt_ms.unwrap_or(0.0), l.loss_pct),
+        Some(l) if l.samples >= 4 => "no reply".into(),
+        _ => "checking…".into(),
+    }
+}
+
+/// A small line chart of the last minute.
+fn sparkline(ui: &mut egui::Ui, values: &[f64], max: f64, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(260.0), 34.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    if values.len() < 2 || max <= 0.0 {
+        return;
+    }
+    let n = 60.0;
+    let pts: Vec<egui::Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let x = rect.right() - (values.len() - 1 - i) as f32 * rect.width() / (n - 1.0);
+            let y = rect.bottom() - 2.0 - (v / max).clamp(0.0, 1.0) as f32 * (rect.height() - 4.0);
+            egui::pos2(x.max(rect.left()), y)
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.5, color)));
+}
+
+/// What will be sent, for the settings preview (same rules as the engine's planner).
+fn preview(src: (u32, u32), dev: &Device, p: &Prefs) -> Option<String> {
+    let (w, h, hz) = dev.display?;
+    let (mut bw, mut bh) = (w.max(h), w.min(h));
+    match p.resolution {
+        Resolution::Max1080 => (bw, bh) = (bw.min(1920), bh.min(1080)),
+        Resolution::Max720 => (bw, bh) = (bw.min(1280), bh.min(720)),
+        _ => {}
+    }
+    let (tw, th) = if p.resolution == Resolution::MatchReceiver { lowcast::plan::fill(src.0, src.1, bw, bh) } else { lowcast::plan::fit(src.0, src.1, bw, bh) };
+    let fps = if p.fps == 0 { hz } else { p.fps };
+    let how = if tw > src.0 {
+        "scaled up"
+    } else if tw < src.0 {
+        "scaled down"
+    } else {
+        "no scaling"
+    };
+    Some(format!("Sends {tw}×{th} at {fps} fps (screen {}×{}, {how})", src.0, src.1))
+}
+
+// ---------- drawing ----------
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.prefs);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        // Link stats and network status change without events: refresh twice a second.
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let devices = self.devices();
+        // A cast measures the screen each time it connects; keep the Screen list in step
+        // (resolution changed or a display unplugged since the app started).
+        if let Some(c) = &self.cast {
+            if let Some((src, _, _)) = c.status().sending {
+                if let Some(list) = self.screens.lock().unwrap().as_mut() {
+                    if let Some(slot) = list.get_mut(c.settings.monitor as usize) {
+                        *slot = src;
+                    }
+                }
+            }
+        }
+        if let Some(p) = &self.prober {
+            p.set_targets(devices.iter().filter_map(|d| d.ping_addr()).collect());
+        }
+        let prober = self.prober.clone();
+        let link = move |d: &Device| -> Option<LinkStats> { prober.as_ref().zip(d.ping_addr()).and_then(|(p, a)| p.stats(&a)) };
+
+        // Settings edited while casting: restart with them after a short pause.
+        if let (Some(c), Some(s)) = (&self.cast, self.settings()) {
+            if c.settings != s {
+                let t = *self.changed_at.get_or_insert_with(Instant::now);
+                if t.elapsed() > Duration::from_millis(800) && c.status().phase != Phase::Stopped {
+                    let d = c.device.clone();
+                    self.start_cast(d, ctx);
+                }
+            } else {
+                self.changed_at = None;
+            }
+        }
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading(RichText::new("LowCast").strong());
+                ui.label(RichText::new("screen casting on your network").weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let n = self.local_net.lock().unwrap().clone();
+                    match n {
+                        None => {
+                            ui.label("This PC: checking network…");
+                        }
+                        Some(n) => {
+                            let pct = n.wifi.as_ref().and_then(|w| w.signal_pct);
+                            let txt = match n.kind {
+                                NetKind::Wifi => format!("Wi-Fi{}{}", n.name.as_ref().map(|s| format!(" \"{s}\"")).unwrap_or_default(), pct.map(|p| format!(" · {p}%")).unwrap_or_default()),
+                                NetKind::Ethernet => format!("Ethernet{}", n.link_mbps.map(|m| format!(" · {m} Mbit/s")).unwrap_or_default()),
+                                NetKind::Unknown => "network type unknown".into(),
+                            };
+                            let link = n.wifi.as_ref().and_then(|w| w.link_mbps).map(|m| format!(" · {m} Mbit/s link")).unwrap_or_default();
+                            ui.label(format!("{txt}{link}"));
+                            let b = match n.kind {
+                                NetKind::Ethernet => Some(4),
+                                _ => pct.map(netinfo::bars_from_pct),
+                            };
+                            bars(ui, b).on_hover_text(
+                                "This PC's own connection.\nWi-Fi: signal from Windows (the taskbar's bars). The radio link rate is the most it could \
+                                 send; real throughput is usually half or less.",
+                            );
+                            ui.label(RichText::new("This PC:").weak());
+                        }
+                    }
+                });
+            });
+            if self.ffmpeg.is_none() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(Color32::from_rgb(220, 80, 60), "FFmpeg was not found. Install it (Windows: winget install Gyan.FFmpeg) or paste the path to ffmpeg here:");
+                    if ui.text_edit_singleline(&mut self.prefs.ffmpeg).lost_focus() {
+                        self.find_ffmpeg();
+                        self.detect_screens(ctx);
+                    }
+                    if ui.button("Look again").clicked() {
+                        self.find_ffmpeg();
+                        self.detect_screens(ctx);
+                    }
+                });
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::left("devices").resizable(true).default_size(330.0).min_size(260.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading("Devices");
+                if devices.is_empty() {
+                    ui.spinner();
+                }
+            });
+            if let Err(e) = &self.watcher {
+                ui.colored_label(Color32::from_rgb(220, 80, 60), format!("Automatic discovery is off: {e}"));
+            }
+            ui.add_space(4.0);
+            let casting_key = self.cast.as_ref().filter(|c| c.status().phase != Phase::Stopped).map(|c| c.device.key.clone());
+            let mut remove = None;
+            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 90.0).show(ui, |ui| {
+                if devices.is_empty() {
+                    ui.label(RichText::new("Searching… Open the LowCast app on your TV or phone, on the same network.").weak());
+                }
+                for d in &devices {
+                    let sel = self.selected.as_deref() == Some(d.key.as_str());
+                    let l = link(d);
+                    let frame = egui::Frame::group(ui.style()).fill(if sel { ui.visuals().selection.bg_fill.linear_multiply(0.35) } else { ui.visuals().panel_fill });
+                    let resp = frame
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                badge(ui, d.badge());
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        // A real widget (not just a click on the card) so screen readers and
+                                        // UI automation can pick a device too.
+                                        if ui.selectable_label(sel, RichText::new(&d.name).strong()).clicked() {
+                                            self.selected = Some(d.key.clone());
+                                        }
+                                        if casting_key.as_deref() == Some(d.key.as_str()) {
+                                            ui.label(RichText::new("CASTING").color(Color32::from_rgb(60, 180, 90)).small().strong());
+                                        } else if l.as_ref().and_then(|l| l.remote.as_ref()).is_some_and(|r| r.busy) {
+                                            ui.label(RichText::new("in use").weak().small());
+                                        }
+                                    });
+                                    let disp = d.display.map(|(w, h, f)| format!("{w}×{h} · {f} Hz · ")).unwrap_or_default();
+                                    let ip = d.ping_addr().or(d.addrs.first().copied()).map(|a| a.ip().to_string()).unwrap_or_default();
+                                    ui.label(RichText::new(format!("{disp}{ip}")).weak().small());
+                                    let remote: Option<ReceiverStatus> = l.as_ref().and_then(|l| l.remote.clone());
+                                    let net = remote.map(|r| net_text(r.net, &r.wifi)).unwrap_or_else(|| "connection type not reported".into());
+                                    ui.label(RichText::new(net).small());
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if d.manual && ui.small_button("Remove").clicked() {
+                                        remove = Some(d.key.clone());
+                                    }
+                                    ui.vertical(|ui| {
+                                        bars(ui, l.as_ref().and_then(|l| l.bars())).on_hover_text(
+                                            "Link to this device, from UDP pings twice a second:\nround-trip time and lost replies over the last 10 s.\n\
+                                             4 bars: under 6 ms and no loss. Does not measure spare bandwidth.",
+                                        );
+                                        ui.label(RichText::new(link_text(&l)).small());
+                                    });
+                                });
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        self.selected = Some(d.key.clone());
+                    }
+                    if resp.double_clicked() && self.ffmpeg.is_some() {
+                        self.selected = Some(d.key.clone());
+                        self.start_cast(d.clone(), ctx);
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+            if let Some(k) = remove {
+                self.prefs.manual.retain(|m| parse_addr(m).map(|a| a.to_string()) != Some(k.clone()));
+            }
+            ui.separator();
+            ui.label("Not listed? Add it by IP address:");
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.add_text).hint_text("192.168.1.20").desired_width(170.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Add").clicked() || enter {
+                    match parse_addr(&self.add_text) {
+                        Some(a) => {
+                            if !self.prefs.manual.iter().any(|m| parse_addr(m) == Some(a)) {
+                                self.prefs.manual.push(a.to_string());
+                            }
+                            self.selected = Some(a.to_string());
+                            self.add_text.clear();
+                            self.add_error = None;
+                        }
+                        None => self.add_error = Some("That is not an IP address.".into()),
+                    }
+                }
+            });
+            if let Some(e) = &self.add_error {
+                ui.colored_label(Color32::from_rgb(220, 80, 60), e);
+            }
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let sel = devices.iter().find(|d| Some(&d.key) == self.selected.as_ref()).cloned();
+                self.cast_controls(ui, ctx, sel.as_ref());
+                ui.add_space(10.0);
+                self.status_panel(ui, &link);
+                ui.add_space(10.0);
+                self.settings_panel(ui, ctx, sel.as_ref());
+            });
+        });
+    }
+}
+
+impl App {
+    fn cast_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sel: Option<&Device>) {
+        let active = self.cast.as_ref().filter(|c| c.status().phase != Phase::Stopped).map(|c| c.device.clone());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            match (&active, sel) {
+                (Some(a), Some(s)) if a.key != s.key => {
+                    ui.heading(format!("Casting to {}", a.name));
+                }
+                (Some(a), _) => {
+                    ui.heading(format!("Casting to {}", a.name));
+                }
+                (None, Some(s)) => {
+                    ui.heading(&s.name);
+                }
+                (None, None) => {
+                    ui.heading("Pick a device on the left");
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let big = |t: &str| egui::Button::new(RichText::new(t).size(17.0)).min_size(egui::vec2(170.0, 36.0));
+            let can = self.ffmpeg.is_some();
+            if let Some(s) = sel {
+                let same = active.as_ref().is_some_and(|a| a.key == s.key);
+                if !same {
+                    let label = if active.is_some() { format!("Switch to {}", s.name) } else { format!("Cast to {}", s.name) };
+                    if ui.add_enabled(can, big(&label)).clicked() {
+                        self.start_cast(s.clone(), ctx);
+                    }
+                }
+            }
+            if active.is_some() && ui.add(big("Stop casting")).clicked() {
+                self.cast = None;
+            }
+        });
+    }
+
+    fn status_panel(&self, ui: &mut egui::Ui, link: &dyn Fn(&Device) -> Option<LinkStats>) {
+        let Some(c) = &self.cast else { return };
+        let st = c.status();
+        if st.phase == Phase::Stopped {
+            return;
+        }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (txt, color) = match st.phase {
+                Phase::Starting | Phase::Connecting if st.attempts <= 1 => ("Connecting…", Color32::from_rgb(220, 170, 40)),
+                Phase::Starting | Phase::Connecting => ("Reconnecting…", Color32::from_rgb(220, 170, 40)),
+                Phase::Casting => ("Live", Color32::from_rgb(60, 180, 90)),
+                Phase::Retrying => ("Connection lost, retrying…", Color32::from_rgb(220, 80, 60)),
+                Phase::Stopped => ("Stopped", Color32::GRAY),
+            };
+            ui.label(RichText::new(txt).color(color).strong().size(16.0));
+            if let Some(e) = &st.error {
+                ui.label(RichText::new(e).small().color(Color32::from_rgb(220, 120, 100)));
+            }
+            if let Some((src, p, enc)) = &st.sending {
+                let size = if (p.w, p.h) == *src {
+                    format!("{}×{} (no scaling)", p.w, p.h)
+                } else {
+                    let how = if p.w > src.0 { "scaled up" } else { "scaled down" };
+                    format!("{}×{} ({how} from {}×{})", p.w, p.h, src.0, src.1)
+                };
+                ui.label(format!(
+                    "Sending {size} at {} fps · {} · encoder: {} · target {:.1} Mbit/s",
+                    p.fps,
+                    if p.codec == Codec::H264 { "H.264" } else { "HEVC" },
+                    enc,
+                    p.kbps as f64 / 1000.0
+                ));
+            }
+            if let Some(d) = &st.display {
+                ui.label(RichText::new(format!("Receiver screen: {}×{} @ {} Hz", d.w, d.h, d.fps)).weak());
+            }
+            match &st.audio {
+                Some(Ok(a)) => {
+                    ui.label(RichText::new(format!("Sound: {a}")).weak());
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("Sound off: {e}")).weak());
+                }
+                None => {}
+            }
+            ui.add_space(6.0);
+            let l = link(&c.device);
+            let s = st.stats.unwrap_or_default();
+            egui::Grid::new("live").num_columns(3).spacing([18.0, 6.0]).show(ui, |ui| {
+                let fps: Vec<f64> = st.history.iter().map(|h| h.fps).collect();
+                let target = st.sending.as_ref().map(|x| x.1.fps as f64).unwrap_or(60.0);
+                ui.label("Frame rate");
+                ui.label(RichText::new(format!("{:.0} fps", s.fps)).strong());
+                sparkline(ui, &fps, target * 1.1, Color32::from_rgb(90, 160, 230));
+                ui.end_row();
+
+                let mb: Vec<f64> = st.history.iter().map(|h| h.video_mbps + h.audio_mbps).collect();
+                let peak = mb.iter().cloned().fold(1.0, f64::max);
+                ui.label("Data rate");
+                ui.label(RichText::new(format!("{:.1} Mbit/s", s.video_mbps + s.audio_mbps)).strong());
+                sparkline(ui, &mb, peak * 1.2, Color32::from_rgb(160, 120, 220));
+                ui.end_row();
+
+                let wait: Vec<f64> = st.history.iter().map(|h| h.net_wait_pct).collect();
+                ui.label("Network wait").on_hover_text(
+                    "Share of time spent waiting for the network to accept data.\nNear 0% is healthy. Above ~20% the link is slower than \
+                     the stream: lower the bitrate or resolution, or move closer to the router.",
+                );
+                let wc = if s.net_wait_pct < 10.0 { Color32::from_rgb(60, 180, 90) } else if s.net_wait_pct < 30.0 { Color32::from_rgb(220, 170, 40) } else { Color32::from_rgb(220, 80, 60) };
+                ui.label(RichText::new(format!("{:.0}%", s.net_wait_pct)).strong().color(wc));
+                sparkline(ui, &wait, 100.0, wc);
+                ui.end_row();
+
+                ui.label("Round trip");
+                ui.horizontal(|ui| {
+                    bars(ui, l.as_ref().and_then(|l| l.bars()));
+                    ui.label(RichText::new(link_text(&l)).strong());
+                });
+                ui.label("");
+                ui.end_row();
+
+                if let Some(r) = l.as_ref().and_then(|l| l.remote.clone()) {
+                    ui.label("Receiver network");
+                    ui.label(net_text(r.net, &r.wifi));
+                    ui.label("");
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn settings_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sel: Option<&Device>) {
+        ui.heading("Settings");
+        if self.cast.is_some() {
+            ui.label(RichText::new("Changes apply to the running cast after a second (it restarts briefly).").weak().small());
+        }
+        ui.add_space(4.0);
+        let screens = self.screens.lock().unwrap().clone();
+        egui::Grid::new("settings").num_columns(2).spacing([16.0, 10.0]).striped(false).show(ui, |ui| {
+            ui.label("Screen");
+            ui.horizontal(|ui| {
+                match &screens {
+                    None if self.ffmpeg.is_some() => {
+                        ui.spinner();
+                        ui.label("Detecting screens…");
+                    }
+                    None => {
+                        ui.label("needs FFmpeg");
+                    }
+                    Some(list) => {
+                        let name = |i: u32| match list.get(i as usize) {
+                            Some((w, h)) => format!("Screen {} — {w}×{h}", i + 1),
+                            None => format!("Screen {}", i + 1),
+                        };
+                        egui::ComboBox::from_id_salt("screen").selected_text(name(self.prefs.monitor)).width(220.0).show_ui(ui, |ui| {
+                            for i in 0..list.len().max(1) as u32 {
+                                ui.selectable_value(&mut self.prefs.monitor, i, name(i));
+                            }
+                        });
+                    }
+                }
+                if ui.small_button("Detect again").on_hover_text("Look for screens again (after plugging one in)").clicked() {
+                    self.detect_screens(ctx);
+                }
+            });
+            ui.end_row();
+
+            ui.label("Resolution");
+            ui.vertical(|ui| {
+                egui::ComboBox::from_id_salt("res").selected_text(self.prefs.resolution.label()).width(300.0).show_ui(ui, |ui| {
+                    for r in [Resolution::MatchReceiver, Resolution::NoUpscale, Resolution::Max1080, Resolution::Max720] {
+                        ui.selectable_value(&mut self.prefs.resolution, r, r.label());
+                    }
+                });
+                let src = screens.as_ref().and_then(|l| l.get(self.prefs.monitor as usize).copied());
+                if let (Some(src), Some(d)) = (src, sel) {
+                    if let Some(t) = preview(src, d, &self.prefs) {
+                        ui.label(RichText::new(t).weak().small());
+                    }
+                }
+                if self.prefs.resolution == Resolution::MatchReceiver {
+                    ui.label(
+                        RichText::new("Scaling up adds data but no detail; it helps when the TV's own scaler is soft. Limited to what the receiver can decode.")
+                            .weak()
+                            .small(),
+                    );
+                }
+            });
+            ui.end_row();
+
+            ui.label("Frame rate");
+            ui.vertical(|ui| {
+                let hz = sel.and_then(|d| d.display).map(|d| d.2);
+                let auto = match hz {
+                    Some(h) => format!("Same as the receiver ({h} Hz)"),
+                    None => "Same as the receiver".into(),
+                };
+                let text = |f: u32| if f == 0 { auto.clone() } else { format!("{f} fps") };
+                egui::ComboBox::from_id_salt("fps").selected_text(text(self.prefs.fps)).width(220.0).show_ui(ui, |ui| {
+                    for f in [0, 24, 30, 48, 60, 90, 120, 144] {
+                        ui.selectable_value(&mut self.prefs.fps, f, text(f));
+                    }
+                });
+                if let Some(h) = hz.filter(|h| self.prefs.fps > *h) {
+                    ui.label(RichText::new(format!("Above the receiver's {h} Hz: the extra frames cannot be shown.")).weak().small());
+                }
+                if (1..=30).contains(&self.prefs.fps) {
+                    ui.label(RichText::new("Lower rates save bandwidth but add up to one frame of delay (33 ms at 30 fps).").weak().small());
+                }
+            });
+            ui.end_row();
+
+            ui.label("Bitrate");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.prefs.auto_bitrate, "Automatic");
+                ui.add_enabled(!self.prefs.auto_bitrate, egui::Slider::new(&mut self.prefs.mbps, 2.0..=80.0).suffix(" Mbit/s").step_by(1.0));
+            });
+            ui.end_row();
+
+            ui.label("Codec");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.prefs.codec, String::new(), "Automatic");
+                ui.radio_value(&mut self.prefs.codec, "h264".into(), "H.264");
+                ui.radio_value(&mut self.prefs.codec, "hevc".into(), "HEVC (less data)");
+            });
+            ui.end_row();
+
+            ui.label("Encoder");
+            let encs: &[(&str, &str)] = if cfg!(windows) {
+                &[("", "Automatic (fastest that works)"), ("nvenc", "NVIDIA (NVENC)"), ("qsv", "Intel (Quick Sync)"), ("amf", "AMD (AMF)"), ("x264", "CPU (x264, slow)")]
+            } else if cfg!(target_os = "macos") {
+                &[("", "Automatic"), ("videotoolbox", "Apple (VideoToolbox)"), ("x264", "CPU (x264, slow)")]
+            } else {
+                &[("", "Automatic"), ("nvenc", "NVIDIA (NVENC)"), ("vaapi", "Intel/AMD (VA-API)"), ("qsv", "Intel (Quick Sync)"), ("x264", "CPU (x264, slow)")]
+            };
+            let cur = encs.iter().find(|e| e.0 == self.prefs.encoder).map(|e| e.1).unwrap_or("Automatic");
+            egui::ComboBox::from_id_salt("enc").selected_text(cur).width(220.0).show_ui(ui, |ui| {
+                for (k, v) in encs {
+                    ui.selectable_value(&mut self.prefs.encoder, k.to_string(), *v);
+                }
+            });
+            ui.end_row();
+
+            ui.label("Sound");
+            ui.checkbox(&mut self.prefs.audio, "Send this PC's sound (uncompressed, about 1.5 Mbit/s)");
+            ui.end_row();
+
+            ui.label("Motion sharpness");
+            ui.vertical(|ui| {
+                ui.add(egui::Slider::new(&mut self.prefs.burst_frames, 2..=16).text("frames of burst"));
+                ui.label(
+                    RichText::new("Higher keeps text sharp while scrolling; each step adds a few ms on the heaviest frames. 8 measured best overall.")
+                        .weak()
+                        .small(),
+                );
+            });
+            ui.end_row();
+        });
+        if let Some(f) = &self.ffmpeg {
+            ui.add_space(8.0);
+            ui.label(RichText::new(format!("FFmpeg: {f}")).weak().small());
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // On exit, wait for the cast thread so FFmpeg is stopped before the process ends.
+        if let Some(mut c) = self.cast.take() {
+            c.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = c.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}

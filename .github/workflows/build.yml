@@ -1,0 +1,152 @@
+# Builds and tests the PC apps on Windows, macOS and Linux, checks that the Android app
+# compiles, and on a version tag (v1.2.3) attaches the PC downloads to a draft release.
+# The Android APK is signed with the author's own key outside CI and uploaded separately.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest }
+          - { name: macos-universal, os: macos-latest }
+          # Older Ubuntu = older glibc, so the binary runs on more distributions.
+          - { name: linux-x64, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: sender
+    env:
+      # Windows: link the C runtime statically so no Visual C++ redistributable is needed.
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Linux build dependencies (window app)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libwayland-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sender
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build (Windows, Linux)
+        if: runner.os != 'macOS'
+        run: cargo build --release --bins
+
+      - name: Build (macOS, Apple silicon + Intel)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --bins --target aarch64-apple-darwin
+          cargo build --release --bins --target x86_64-apple-darwin
+
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || VERSION="dev"
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+          DIR="LowCast-$VERSION-${{ matrix.name }}"
+          mkdir -p "$DIR"
+          cp ../README.md ../LICENSE "$DIR/"
+          case "${{ runner.os }}" in
+            Windows)
+              cp target/release/lowcast-app.exe target/release/lowcast.exe "$DIR/"
+              7z a -tzip "$OUT/$DIR.zip" "$DIR" > /dev/null
+              ;;
+            Linux)
+              cp target/release/lowcast-app target/release/lowcast "$DIR/"
+              tar -czf "$OUT/$DIR.tar.gz" "$DIR"
+              ;;
+            macOS)
+              APP="$DIR/LowCast.app/Contents"
+              mkdir -p "$APP/MacOS"
+              lipo -create target/aarch64-apple-darwin/release/lowcast-app target/x86_64-apple-darwin/release/lowcast-app -output "$APP/MacOS/lowcast-app"
+              lipo -create target/aarch64-apple-darwin/release/lowcast target/x86_64-apple-darwin/release/lowcast -output "$DIR/lowcast"
+              cat > "$APP/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>LowCast</string>
+            <key>CFBundleDisplayName</key><string>LowCast</string>
+            <key>CFBundleIdentifier</key><string>dev.lowcast.sender</string>
+            <key>CFBundleExecutable</key><string>lowcast-app</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>CFBundleVersion</key><string>$VERSION</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSMicrophoneUsageDescription</key><string>LowCast captures system audio from a loopback device (for example BlackHole) to play it on the receiver.</string>
+          </dict></plist>
+          EOF
+              # Ad-hoc signature: required for Apple silicon to run it at all. Not notarized.
+              codesign --force --deep -s - "$DIR/LowCast.app"
+              codesign --force -s - "$DIR/lowcast"
+              ditto -c -k --keepParent "$DIR" "$OUT/$DIR.zip"
+              ;;
+          esac
+          ls -la "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+
+  android:
+    name: android (compile check)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Build (debug-signed; the published APK is signed by the author)
+        run: chmod +x gradlew && ./gradlew assembleRelease --no-daemon
+
+  release:
+    name: attach to release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload to the (draft) release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la dist
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --draft --title "LowCast $GITHUB_REF_NAME" --notes "Release notes coming."
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber

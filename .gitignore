@@ -1,0 +1,12 @@
+# Rust
+target/
+# Android / Gradle
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+# Signing keys and their passwords never go into the repository
+*.jks
+*.keystore
+keystore.properties

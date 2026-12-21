@@ -1,0 +1,38 @@
+[package]
+name = "lowcast"
+version = "0.1.0"
+edition = "2021"
+description = "Low-latency screen casting from a PC (Windows/macOS/Linux) to Android phones and TVs on the same network"
+license = "MIT"
+authors = ["Shubham Singh"]
+repository = "https://github.com/shubhamkuwarbi10-ai/lowcast"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mdns-sd = "0.13"
+socket2 = "0.5"
+gethostname = "0.5"
+# Window app. OpenGL backend (glow) instead of the default wgpu: far smaller and faster to build.
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11", "accesskit"] }
+
+[[bin]]
+name = "lowcast"
+path = "src/main.rs"
+
+[[bin]]
+name = "lowcast-app"
+path = "src/app.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+# WASAPI loopback capture of what the PC is playing (FFmpeg cannot do this on Windows).
+[target.'cfg(windows)'.dependencies]
+cpal = "0.15"
+# This PC's Wi-Fi signal and link type (the same WinRT API as the taskbar's Wi-Fi icon).
+windows = { version = "0.61", features = ["Networking_Connectivity", "Foundation"] }
