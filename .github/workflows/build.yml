@@ -127,7 +127,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      # GitHub's Ubuntu images ship the Android SDK (ANDROID_HOME) with licenses accepted;
+      # Gradle fetches the exact platform and build-tools it needs. (setup-android@v3 is not
+      # used: it installs the removed "tools" package by default and fails.)
       - name: Build (debug-signed; the published APK is signed by the author)
         run: chmod +x gradlew && ./gradlew assembleRelease --no-daemon
 
