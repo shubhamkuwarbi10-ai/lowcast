@@ -4,6 +4,9 @@
 // No console window behind the app on Windows (release builds; debug keeps it for logs).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app_theme;
+use app_theme as theme;
+
 use eframe::egui::{self, Color32, RichText};
 use lowcast::capture::{self, Plan};
 use lowcast::discovery::{Devices, Watcher};
@@ -12,7 +15,7 @@ use lowcast::link::{LinkStats, Prober};
 use lowcast::netinfo::{self, LocalNet};
 use lowcast::protocol::{Codec, DisplayInfo, NetKind, ReceiverStatus, DEFAULT_PORT};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,9 +23,21 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
+    // Used by the installer to give shortcuts the app's icon.
+    let args: Vec<String> = std::env::args().collect();
+    if let [_, flag, path] = args.as_slice() {
+        if flag == "--write-icon" {
+            if let Err(e) = std::fs::write(path, theme::ico_file()) {
+                eprintln!("cannot write {path}: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LowCast")
+            .with_icon(theme::icon())
             .with_inner_size([980.0, 660.0])
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
@@ -178,6 +193,7 @@ struct CastHandle {
     settings: Settings,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<CastStatus>>,
+    started: Instant,
     /// Sound level 0-100; read by the audio sender for every chunk, so changes are instant.
     volume: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
@@ -202,7 +218,7 @@ impl CastHandle {
             .name("lowcast-cast".into())
             .spawn(move || cast_loop(d2, set2, v2, devices, st, s2, ctx))
             .ok();
-        CastHandle { device, settings, stop, status, volume, thread }
+        CastHandle { device, settings, stop, status, started: Instant::now(), volume, thread }
     }
 
     fn status(&self) -> CastStatus {
@@ -307,11 +323,13 @@ struct App {
     cast: Option<CastHandle>,
     /// Settings changed while casting: restart once they stop changing.
     changed_at: Option<Instant>,
+    /// Devices already drawn, so new ones fade in.
+    seen: HashSet<String>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        flat_style(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx);
         let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         let ctx = cc.egui_ctx.clone();
         let watcher = Watcher::start(move || ctx.request_repaint()).map_err(|e| format!("{e:#}"));
@@ -337,6 +355,7 @@ impl App {
             add_error: None,
             cast: None,
             changed_at: None,
+            seen: HashSet::new(),
         };
         app.find_ffmpeg();
         app.detect_screens(&cc.egui_ctx);
@@ -433,38 +452,23 @@ impl App {
 
 // ---------- small widgets ----------
 
-/// Square corners and no shadows, in both light and dark themes.
-fn flat_style(ctx: &egui::Context) {
-    use egui::{CornerRadius, Shadow};
-    ctx.all_styles_mut(|s| {
-        let v = &mut s.visuals;
-        v.window_corner_radius = CornerRadius::ZERO;
-        v.menu_corner_radius = CornerRadius::ZERO;
-        v.window_shadow = Shadow::NONE;
-        v.popup_shadow = Shadow::NONE;
-        let w = &mut v.widgets;
-        for wv in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-            wv.corner_radius = CornerRadius::ZERO;
-            wv.expansion = 0.0;
-        }
-    });
-}
-
-fn badge(ui: &mut egui::Ui, text: &str) {
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), Color32::WHITE);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(58.0, 22.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(70, 110, 170));
+    ui.painter().rect_filled(rect, 0.0, color);
     ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
 }
 
-/// Four signal bars; None = unknown (grey).
-fn bars(ui: &mut egui::Ui, n: Option<u8>) -> egui::Response {
+/// Four signal bars; None = unknown (grey). Bars fill and empty smoothly; `id` keeps
+/// each set's animation apart.
+fn bars(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, n: Option<u8>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 14.0), egui::Sense::hover());
+    let level = ui.ctx().animate_value_with_time(egui::Id::unique(("bars", id)), n.unwrap_or(0) as f32, 0.35);
     let color = match n {
-        Some(4) => Color32::from_rgb(60, 180, 90),
-        Some(3) => Color32::from_rgb(120, 190, 70),
-        Some(2) => Color32::from_rgb(220, 170, 40),
-        Some(_) => Color32::from_rgb(220, 80, 60),
+        Some(4) => theme::GOOD,
+        Some(3) => theme::OKAY,
+        Some(2) => theme::WARN,
+        Some(_) => theme::BAD,
         None => Color32::GRAY,
     };
     let off = ui.visuals().widgets.inactive.bg_fill;
@@ -472,10 +476,21 @@ fn bars(ui: &mut egui::Ui, n: Option<u8>) -> egui::Response {
         let h = 4.0 + 3.3 * i as f32;
         let x = rect.left() + i as f32 * 5.5;
         let r = egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + 4.0, rect.bottom()));
-        let on = n.is_some_and(|n| i < n);
-        ui.painter().rect_filled(r, 0.0, if on { color } else { off });
+        ui.painter().rect_filled(r, 0.0, theme::mix(off, color, level - i as f32));
     }
     resp
+}
+
+/// A dot that breathes while `live` (needs repaints, which the app asks for while casting).
+fn pulse_dot(ui: &mut egui::Ui, color: Color32, live: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    let c = rect.center();
+    if live {
+        let t = ui.input(|i| i.time) as f32;
+        let phase = (t * std::f32::consts::TAU / 1.6).sin() * 0.5 + 0.5;
+        ui.painter().circle_filled(c, 3.5 + 2.5 * phase, color.gamma_multiply(0.35 * (1.0 - phase)));
+    }
+    ui.painter().circle_filled(c, 3.5, color);
 }
 
 /// "4K screen", "1080p screen"...: what a non-technical user recognises.
@@ -538,6 +553,18 @@ fn sparkline(ui: &mut egui::Ui, values: &[f64], max: f64, color: Color32) {
             egui::pos2(x.max(rect.left()), y)
         })
         .collect();
+    // Soft fill under the line, fading towards the bottom.
+    let mut mesh = egui::Mesh::default();
+    for p in &pts {
+        mesh.colored_vertex(*p, color.gamma_multiply(0.28));
+        mesh.colored_vertex(egui::pos2(p.x, rect.bottom()), color.gamma_multiply(0.02));
+    }
+    for i in 0..pts.len() as u32 - 1 {
+        let k = i * 2;
+        mesh.add_triangle(k, k + 1, k + 2);
+        mesh.add_triangle(k + 1, k + 3, k + 2);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
     ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.5, color)));
 }
 
@@ -573,6 +600,10 @@ impl eframe::App for App {
         let ctx = &ui.ctx().clone();
         // Link stats and network status change without events: refresh twice a second.
         ctx.request_repaint_after(Duration::from_millis(500));
+        // The "live" dots breathe: about 30 redraws a second, only while casting.
+        if self.cast.as_ref().is_some_and(|c| c.status().phase == Phase::Casting) {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
         let devices = self.devices();
         // A cast measures the screen each time it connects; keep the Screen list in step
         // (resolution changed or a display unplugged since the app started).
@@ -607,7 +638,9 @@ impl eframe::App for App {
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.heading(RichText::new("LowCast").strong());
+                ui.heading(RichText::new("Low").strong());
+                ui.add_space(-ui.spacing().item_spacing.x);
+                ui.heading(RichText::new("Cast").strong().color(theme::ACCENT2));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.toggle_value(&mut self.prefs.advanced, "Advanced")
                         .on_hover_text("Show technical details: codec, encoder, bitrate, link numbers and live charts.");
@@ -629,7 +662,7 @@ impl eframe::App for App {
                                 NetKind::Ethernet => "Wired",
                                 NetKind::Unknown => "Network",
                             });
-                            bars(ui, b);
+                            bars(ui, "pc", b);
                             ui.label(RichText::new("This PC:").weak());
                         }
                         Some(n) => {
@@ -645,7 +678,7 @@ impl eframe::App for App {
                                 NetKind::Ethernet => Some(4),
                                 _ => pct.map(netinfo::bars_from_pct),
                             };
-                            bars(ui, b).on_hover_text(
+                            bars(ui, "pc", b).on_hover_text(
                                 "This PC's own connection.\nWi-Fi: signal from Windows (the taskbar's bars). The radio link rate is the most it could \
                                  send; real throughput is usually half or less.",
                             );
@@ -657,7 +690,7 @@ impl eframe::App for App {
             if self.ffmpeg.is_none() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(Color32::from_rgb(220, 80, 60), "FFmpeg was not found. Install it (Windows: winget install Gyan.FFmpeg) or paste the path to ffmpeg here:");
+                    ui.colored_label(theme::BAD, "FFmpeg was not found. Install it (Windows: winget install Gyan.FFmpeg) or paste the path to ffmpeg here:");
                     if ui.text_edit_singleline(&mut self.prefs.ffmpeg).lost_focus() {
                         self.find_ffmpeg();
                         self.detect_screens(ctx);
@@ -669,18 +702,20 @@ impl eframe::App for App {
                 });
             }
             ui.add_space(4.0);
+            let r = ui.max_rect();
+            theme::gradient_strip(ui, egui::Rect::from_min_max(egui::pos2(r.left() - 8.0, r.bottom() + 1.0), egui::pos2(r.right() + 8.0, r.bottom() + 3.0)));
         });
 
         egui::Panel::left("devices").resizable(true).default_size(330.0).min_size(260.0).show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.heading("Devices");
+                theme::heading(ui, "Devices");
                 if devices.is_empty() {
                     ui.spinner();
                 }
             });
             if let Err(e) = &self.watcher {
-                ui.colored_label(Color32::from_rgb(220, 80, 60), format!("Automatic discovery is off: {e}"));
+                ui.colored_label(theme::BAD, format!("Automatic discovery is off: {e}"));
             }
             ui.add_space(4.0);
             let casting_key = self.cast.as_ref().filter(|c| c.status().phase != Phase::Stopped).map(|c| c.device.key.clone());
@@ -692,12 +727,22 @@ impl eframe::App for App {
                 for d in &devices {
                     let sel = self.selected.as_deref() == Some(d.key.as_str());
                     let l = link(d);
-                    let frame = egui::Frame::group(ui.style()).fill(if sel { ui.visuals().selection.bg_fill.linear_multiply(0.35) } else { ui.visuals().panel_fill });
-                    let resp = frame
+                    let id = egui::Id::unique(("card", &d.key));
+                    // New devices fade and slide in: the first frame animates from 0.
+                    let appear = ctx.animate_bool_with_time(id.with("in"), !self.seen.insert(d.key.clone()), 0.35);
+                    let hovered = ctx.read_response(id).is_some_and(|r| r.hovered());
+                    let hov = ctx.animate_bool_with_time(id.with("hover"), hovered, 0.12);
+                    let pick = ctx.animate_bool_with_time(id.with("sel"), sel, 0.2);
+                    let kind = theme::kind_color(&d.kind);
+                    ui.add_space((1.0 - appear) * 10.0);
+                    let bg = ui.painter().add(egui::Shape::Noop);
+                    let resp = egui::Frame::new()
+                        .inner_margin(egui::Margin { left: 10, right: 8, top: 7, bottom: 7 })
                         .show(ui, |ui| {
+                            ui.multiply_opacity(appear);
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                badge(ui, d.badge());
+                                badge(ui, d.badge(), kind);
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
                                         // A real widget (not just a click on the card) so screen readers and
@@ -706,7 +751,8 @@ impl eframe::App for App {
                                             self.selected = Some(d.key.clone());
                                         }
                                         if casting_key.as_deref() == Some(d.key.as_str()) {
-                                            ui.label(RichText::new("CASTING").color(Color32::from_rgb(60, 180, 90)).small().strong());
+                                            pulse_dot(ui, theme::GOOD, true);
+                                            ui.label(RichText::new("CASTING").color(theme::GOOD).small().strong());
                                         } else if l.as_ref().and_then(|l| l.remote.as_ref()).is_some_and(|r| r.busy) {
                                             ui.label(RichText::new("in use").weak().small());
                                         }
@@ -727,7 +773,7 @@ impl eframe::App for App {
                                         remove = Some(d.key.clone());
                                     }
                                     ui.vertical(|ui| {
-                                        bars(ui, l.as_ref().and_then(|l| l.bars())).on_hover_text(
+                                        bars(ui, &d.key, l.as_ref().and_then(|l| l.bars())).on_hover_text(
                                             "Link to this device, from UDP pings twice a second:\nround-trip time and lost replies over the last 10 s.\n\
                                              4 bars: under 6 ms and no loss. Does not measure spare bandwidth.",
                                         );
@@ -738,8 +784,15 @@ impl eframe::App for App {
                                 });
                             });
                         })
-                        .response
-                        .interact(egui::Sense::click());
+                        .response;
+                    let resp = ui.interact(resp.rect, id, egui::Sense::click());
+                    let v = ui.visuals();
+                    let base = theme::mix(v.faint_bg_color, v.widgets.hovered.bg_fill, hov);
+                    let fill = theme::mix(base, theme::mix(base, kind, 0.22), pick).gamma_multiply(appear);
+                    let r = resp.rect;
+                    ui.painter().set(bg, egui::Shape::rect_filled(r, 0.0, fill));
+                    let edge = egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 3.0 * pick.max(hov * 0.5), r.bottom()));
+                    ui.painter().rect_filled(edge, 0.0, kind.gamma_multiply(appear));
                     if resp.clicked() {
                         self.selected = Some(d.key.clone());
                     }
@@ -773,7 +826,7 @@ impl eframe::App for App {
                 }
             });
             if let Some(e) = &self.add_error {
-                ui.colored_label(Color32::from_rgb(220, 80, 60), e);
+                ui.colored_label(theme::BAD, e);
             }
         });
 
@@ -812,18 +865,18 @@ impl App {
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let big = |t: &str| egui::Button::new(RichText::new(t).size(17.0)).min_size(egui::vec2(170.0, 36.0));
+            let big = |t: &str, fill: Color32| egui::Button::new(RichText::new(t).size(17.0).color(Color32::WHITE)).fill(fill).min_size(egui::vec2(170.0, 36.0));
             let can = self.ffmpeg.is_some();
             if let Some(s) = sel {
                 let same = active.as_ref().is_some_and(|a| a.key == s.key);
                 if !same {
                     let label = if active.is_some() { format!("Switch to {}", s.name) } else { format!("Cast to {}", s.name) };
-                    if ui.add_enabled(can, big(&label)).clicked() {
+                    if ui.add_enabled(can, big(&label, theme::ACCENT)).clicked() {
                         self.start_cast(s.clone(), ctx);
                     }
                 }
             }
-            if active.is_some() && ui.add(big("Stop casting")).clicked() {
+            if active.is_some() && ui.add(big("Stop casting", theme::BAD)).clicked() {
                 self.cast = None;
             }
         });
@@ -866,18 +919,34 @@ impl App {
         if st.phase == Phase::Stopped {
             return;
         }
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        // Fade and slide in for each new cast (the handle's start time keys the animation).
+        let id = egui::Id::unique(("status-in", c.started));
+        let first = ui.ctx().memory_mut(|m| {
+            let first = m.data.get_temp::<bool>(id.with("seen")).is_none();
+            m.data.insert_temp(id.with("seen"), true);
+            first
+        });
+        let shown = ui.ctx().animate_bool_with_time(id, !first, 0.3);
+        ui.add_space((1.0 - shown) * 14.0);
+        let (txt, color) = match st.phase {
+            Phase::Starting | Phase::Connecting if st.attempts <= 1 => ("Connecting…", theme::WARN),
+            Phase::Starting | Phase::Connecting => ("Reconnecting…", theme::WARN),
+            Phase::Casting => ("Live", theme::GOOD),
+            Phase::Retrying => ("Connection lost, retrying…", theme::BAD),
+            Phase::Stopped => ("Stopped", Color32::GRAY),
+        };
+        let tint = ui.ctx().animate_value_with_time(egui::Id::unique("status-tint"), if st.phase == Phase::Casting { 1.0 } else { 0.0 }, 0.4);
+        let edge_color = theme::mix(theme::WARN, theme::GOOD, tint);
+        let bg = ui.painter().add(egui::Shape::Noop);
+        let inner = egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 10, top: 10, bottom: 10 }).show(ui, |ui| {
+            ui.multiply_opacity(shown);
             ui.set_width(ui.available_width());
-            let (txt, color) = match st.phase {
-                Phase::Starting | Phase::Connecting if st.attempts <= 1 => ("Connecting…", Color32::from_rgb(220, 170, 40)),
-                Phase::Starting | Phase::Connecting => ("Reconnecting…", Color32::from_rgb(220, 170, 40)),
-                Phase::Casting => ("Live", Color32::from_rgb(60, 180, 90)),
-                Phase::Retrying => ("Connection lost, retrying…", Color32::from_rgb(220, 80, 60)),
-                Phase::Stopped => ("Stopped", Color32::GRAY),
-            };
-            ui.label(RichText::new(txt).color(color).strong().size(16.0));
+            ui.horizontal(|ui| {
+                pulse_dot(ui, color, st.phase == Phase::Casting);
+                ui.label(RichText::new(txt).color(color).strong().size(16.0));
+            });
             if let Some(e) = &st.error {
-                ui.label(RichText::new(e).small().color(Color32::from_rgb(220, 120, 100)));
+                ui.label(RichText::new(e).small().color(theme::mix(theme::BAD, Color32::WHITE, 0.25)));
             }
             if !self.prefs.advanced {
                 if let Some((_, p, _)) = &st.sending {
@@ -918,19 +987,22 @@ impl App {
             ui.add_space(6.0);
             let l = link(&c.device);
             let s = st.stats.unwrap_or_default();
+            // Numbers glide to each new once-a-second reading instead of jumping.
+            let glide = |name: &str, v: f64| ui.ctx().animate_value_with_time(egui::Id::unique(("glide", name)), v as f32, 0.6) as f64;
+            let (g_fps, g_mb, g_wait) = (glide("fps", s.fps), glide("mb", s.video_mbps + s.audio_mbps), glide("wait", s.net_wait_pct));
             egui::Grid::new("live").num_columns(3).spacing([18.0, 6.0]).show(ui, |ui| {
                 let fps: Vec<f64> = st.history.iter().map(|h| h.fps).collect();
                 let target = st.sending.as_ref().map(|x| x.1.fps as f64).unwrap_or(60.0);
                 ui.label("Frame rate");
-                ui.label(RichText::new(format!("{:.0} fps", s.fps)).strong());
-                sparkline(ui, &fps, target * 1.1, Color32::from_rgb(90, 160, 230));
+                ui.label(RichText::new(format!("{g_fps:.0} fps")).strong());
+                sparkline(ui, &fps, target * 1.1, theme::ACCENT2);
                 ui.end_row();
 
                 let mb: Vec<f64> = st.history.iter().map(|h| h.video_mbps + h.audio_mbps).collect();
                 let peak = mb.iter().cloned().fold(1.0, f64::max);
                 ui.label("Data rate");
-                ui.label(RichText::new(format!("{:.1} Mbit/s", s.video_mbps + s.audio_mbps)).strong());
-                sparkline(ui, &mb, peak * 1.2, Color32::from_rgb(160, 120, 220));
+                ui.label(RichText::new(format!("{g_mb:.1} Mbit/s")).strong());
+                sparkline(ui, &mb, peak * 1.2, theme::VIOLET);
                 ui.end_row();
 
                 let wait: Vec<f64> = st.history.iter().map(|h| h.net_wait_pct).collect();
@@ -938,14 +1010,14 @@ impl App {
                     "Share of time spent waiting for the network to accept data.\nNear 0% is healthy. Above ~20% the link is slower than \
                      the stream: lower the bitrate or resolution, or move closer to the router.",
                 );
-                let wc = if s.net_wait_pct < 10.0 { Color32::from_rgb(60, 180, 90) } else if s.net_wait_pct < 30.0 { Color32::from_rgb(220, 170, 40) } else { Color32::from_rgb(220, 80, 60) };
-                ui.label(RichText::new(format!("{:.0}%", s.net_wait_pct)).strong().color(wc));
+                let wc = if s.net_wait_pct < 10.0 { theme::GOOD } else if s.net_wait_pct < 30.0 { theme::WARN } else { theme::BAD };
+                ui.label(RichText::new(format!("{g_wait:.0}%")).strong().color(wc));
                 sparkline(ui, &wait, 100.0, wc);
                 ui.end_row();
 
                 ui.label("Round trip");
                 ui.horizontal(|ui| {
-                    bars(ui, l.as_ref().and_then(|l| l.bars()));
+                    bars(ui, ("status", &c.device.key), l.as_ref().and_then(|l| l.bars()));
                     ui.label(RichText::new(link_text(&l)).strong());
                 });
                 ui.label("");
@@ -959,10 +1031,15 @@ impl App {
                 }
             });
         });
+        let r = inner.response.rect;
+        let v = ui.visuals();
+        ui.painter().set(bg, egui::Shape::rect_filled(r, 0.0, theme::mix(v.panel_fill, v.faint_bg_color, shown)));
+        let edge = egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 4.0, r.top() + r.height() * shown));
+        ui.painter().rect_filled(edge, 0.0, edge_color);
     }
 
     fn settings_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sel: Option<&Device>) {
-        ui.heading("Settings");
+        theme::heading(ui, "Settings");
         if self.cast.is_some() {
             ui.label(RichText::new("Changes apply to the running cast after a second (it restarts briefly).").weak().small());
         }
@@ -1052,9 +1129,12 @@ impl App {
             ui.checkbox(&mut self.prefs.audio, "Send this PC's sound");
             ui.end_row();
 
-            if !self.prefs.advanced {
+            // The technical rows fade in and out with the Advanced switch.
+            let adv = ui.ctx().animate_bool_with_time(egui::Id::unique("advanced-rows"), self.prefs.advanced, 0.25);
+            if adv <= 0.0 {
                 return;
             }
+            ui.multiply_opacity(adv);
 
             ui.label("Bitrate");
             ui.horizontal(|ui| {

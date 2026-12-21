@@ -74,7 +74,7 @@ jobs:
           cp ../README.md ../LICENSE "$DIR/"
           case "${{ runner.os }}" in
             Windows)
-              cp target/release/lowcast-app.exe target/release/lowcast.exe "$DIR/"
+              cp target/release/lowcast-app.exe target/release/lowcast.exe ../packaging/windows/install.ps1 "$DIR/"
               7z a -tzip "$OUT/$DIR.zip" "$DIR" > /dev/null
               ;;
             Linux)

@@ -11,7 +11,7 @@ Get the files from the [latest release](https://github.com/shubhamkuwarbi10-ai/l
 | You have | Download | Then |
 |---|---|---|
 | Android TV / phone / tablet (the receiver) | `LowCast-…-android.apk` | Install it (see "Installing on a TV" below) and open **LowCast** |
-| Windows 10/11 (64-bit) | `LowCast-…-windows-x64.zip` | Unzip, run `lowcast-app.exe` |
+| Windows 10/11 (64-bit) | `LowCast-…-windows-x64.zip` | Unzip and run `lowcast-app.exe`, or right-click `install.ps1` → **Run with PowerShell** to install it with Start menu and desktop shortcuts (no admin needed; `install.ps1 -Uninstall` removes it) |
 | macOS 11+ (Apple silicon and Intel) | `LowCast-…-macos-universal.zip` | Unzip, right-click **LowCast.app** → Open (it is not notarized), allow Screen Recording |
 | Linux x64 (X11; Wayland via kmsgrab) | `LowCast-…-linux-x64.tar.gz` | Extract, run `./lowcast-app` |
 
@@ -271,6 +271,8 @@ Also measured:
 
 ```
 sender/src/app.rs         window app (egui): devices + link bars, settings, live stats
+sender/src/app_theme.rs   window app look: colours, flat style, app icon (drawn in code)
+packaging/windows/install.ps1  per-user install with Start menu and desktop shortcuts
 sender/src/main.rs        command line: receiver picker, cast loop with reconnect
 sender/src/engine.rs      one cast session (shared by both front ends)
 sender/src/link.rs        UDP link check: pinger and responder (unit tested)
