@@ -1580,10 +1580,18 @@ mod tests {
         assert!(supports(&p, 1280, 720, 60));
         assert!(supports(&p, 2400, 1080, 120));
         assert_eq!(effective_modes(&p)[0], (1280, 720, 60.0), "new modes go first");
-        // Exactly the two blocks were added, in the file's style (CRLF, 8/12 spaces).
-        let b1 = "\r\n        <resolution> <!-- added by LowCast -->\r\n            <width>1280</width>\r\n            <height>720</height>\r\n            <refresh_rate>60</refresh_rate>\r\n        </resolution>";
+        // Exactly the two blocks were added, in the file's style (8/12 spaces).
+        let nl = if FIXTURE.contains("\r\n") { "\r\n" } else { "\n" };
+        let b1 = format!(
+            "{nl}        <resolution> <!-- added by LowCast -->{nl}            <width>1280</width>{nl}            <height>720</height>{nl}            <refresh_rate>60</refresh_rate>{nl}        </resolution>"
+        );
         let b2 = b1.replace("1280", "2400").replace("720", "1080").replace(">60<", ">120<");
-        assert_eq!(without(&without(&out, b1), &b2), FIXTURE);
+        assert_eq!(without(&without(&out, &b1), &b2), FIXTURE);
+        let lf_fixture = FIXTURE.replace("\r\n", "\n");
+        let lf_b1 = b1.replace("\r\n", "\n");
+        let lf_b2 = lf_b1.replace("1280", "2400").replace("720", "1080").replace(">60<", ">120<");
+        let lf_out = ensure_modes(&lf_fixture, &[(1280, 720, 60), (2400, 1080, 120)]);
+        assert_eq!(without(&without(&lf_out, &lf_b1), &lf_b2), lf_fixture);
         assert_eq!(ensure_modes(&out, &[(1280, 720, 60), (2400, 1080, 120)]), out, "idempotent");
         // Other settings untouched.
         assert_eq!(p.count, Some(1));
