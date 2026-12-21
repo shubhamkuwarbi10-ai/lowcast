@@ -275,8 +275,14 @@ fn vdd(cmd: VddCmd) -> Result<()> {
             match vdd::status() {
                 vdd::Status::NotSupported => println!("Virtual screens are not supported on this system."),
                 vdd::Status::NotInstalled => println!("Virtual Display Driver: not installed."),
-                vdd::Status::Installed { version, monitors } => {
-                    println!("Virtual Display Driver {}: {monitors} virtual screen(s).", version.as_deref().unwrap_or("(version unknown)"));
+                vdd::Status::Installed { version, .. } => {
+                    let ms = vdd::monitors().unwrap_or_default();
+                    let on = ms.iter().filter(|m| m.active).count();
+                    println!(
+                        "Virtual Display Driver {}: {} virtual screen(s), {on} on the desktop.",
+                        version.as_deref().unwrap_or("(version unknown)"),
+                        ms.len()
+                    );
                     println!("Settings: {}", vdd::settings_path().display());
                 }
             }
