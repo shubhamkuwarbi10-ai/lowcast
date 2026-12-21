@@ -233,6 +233,23 @@ pub fn set_monitors(modes: &[VirtualMode]) -> Result<Vec<String>> {
     }
 }
 
+/// Like [`set_monitors`], but for a pool that is kept between uses so the driver restarts
+/// rarely (each restart is a crash of its host process that Windows limits): `n` monitors
+/// exist, all `modes` are offered, and only the first `active` (by connector) have to be
+/// on the desktop. Returns all `n` ids in connector order.
+pub fn set_monitors_pool(n: usize, active: usize, modes: &[VirtualMode]) -> Result<Vec<String>> {
+    #[cfg(windows)]
+    {
+        let _g = lock();
+        win::set_monitors_pool(n, active, modes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (n, active, modes);
+        bail!("virtual monitors are only supported on Windows")
+    }
+}
+
 /// GPU the virtual monitors are rendered on (DXGI adapter description, e.g.
 /// "NVIDIA GeForce RTX 3060 Laptop GPU"); None = the driver's default. The driver matches
 /// the name case-insensitively and falls back to its best GPU if there is no such adapter.
@@ -945,6 +962,16 @@ mod win {
         if change_state(DICS_PROPCHANGE, DICS_FLAG_CONFIGSPECIFIC)? == 0 {
             bail!("the virtual display driver is not installed");
         }
+        // A device Windows stopped after repeated crashes (it shows no monitors) needs a
+        // full off and on, like Device Manager's Disable + Enable.
+        let t = Instant::now();
+        while vdd_targets().map(|m| m.is_empty()).unwrap_or(true) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if vdd_targets().map(|m| m.is_empty()).unwrap_or(true) {
+            change_state(DICS_DISABLE, DICS_FLAG_GLOBAL)?;
+            change_state(DICS_ENABLE, DICS_FLAG_GLOBAL)?;
+        }
         Ok(())
     }
 
@@ -1151,12 +1178,28 @@ mod win {
 
     /// Wait until exactly `n` virtual monitors exist and all are part of the desktop.
     pub fn wait_for(n: usize, timeout: Duration) -> Result<Vec<String>> {
+        wait_for_active(n, n, timeout)
+    }
+
+    /// Wait until exactly `n` virtual monitors exist and the first `active` of them (by
+    /// connector) are on the desktop.
+    pub fn wait_for_active(n: usize, active_n: usize, timeout: Duration) -> Result<Vec<String>> {
         let end = Instant::now() + timeout;
+        // Windows remembers a monitor that was taken off the desktop and leaves it off when
+        // it comes back: after a short grace period, switch the virtual ones on ourselves.
+        let mut all_there: Option<Instant> = None;
+        let mut switched_on = false;
         loop {
             let t = vdd_targets()?;
-            let active = t.iter().filter(|m| m.active).count();
-            if t.len() == n && active == n {
+            let active = t.iter().take(active_n).filter(|m| m.active).count();
+            if t.len() == n && active == active_n {
                 return Ok(t.into_iter().map(|m| m.id).collect());
+            }
+            if t.len() == n && !switched_on && all_there.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(1) {
+                switched_on = true;
+                let off: Vec<&str> = t.iter().take(active_n).filter(|m| !m.active).map(|m| m.id.as_str()).collect();
+                let _ = crate::displays::switch_on(&off);
+                continue;
             }
             if Instant::now() >= end {
                 if t.len() == n {
@@ -1396,19 +1439,22 @@ mod win {
     }
 
     pub fn set_monitors(modes: &[VirtualMode]) -> Result<Vec<String>> {
+        set_monitors_pool(modes.len(), modes.len(), modes)
+    }
+
+    pub fn set_monitors_pool(n: usize, active_n: usize, modes: &[VirtualMode]) -> Result<Vec<String>> {
         installed()?;
-        if modes.is_empty() {
+        if n == 0 {
             need_admin("Turning off all virtual monitors")?;
             change_state(DICS_DISABLE, DICS_FLAG_GLOBAL)?;
             return wait_for(0, WAIT);
         }
-        if modes.len() > MAX_MONITORS {
+        if n > MAX_MONITORS {
             bail!("at most {MAX_MONITORS} virtual monitors");
         }
         if let Some(m) = modes.iter().find(|m| m.w == 0 || m.h == 0 || m.hz == 0) {
             bail!("invalid mode {}x{} at {} Hz", m.w, m.h, m.hz);
         }
-        let n = modes.len();
         let (xml, enc) = read_settings()?;
         let wanted: Vec<(u32, u32, u32)> = modes.iter().map(|m| (m.w, m.h, m.hz)).collect();
         let new = settings::ensure_modes(&settings::set_count(&xml, n as u32), &wanted);
@@ -1421,7 +1467,7 @@ mod win {
         if changed || present != n || disabled {
             reload(&format!("SETDISPLAYCOUNT {n}"))?;
         }
-        wait_for(n, WAIT)
+        wait_for_active(n, active_n, WAIT)
     }
 
     pub fn set_gpu(name: Option<&str>) -> Result<()> {

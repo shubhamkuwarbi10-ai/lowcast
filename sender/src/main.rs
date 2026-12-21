@@ -71,6 +71,11 @@ enum VddCmd {
         #[arg(long, hide = true)]
         result: Option<std::path::PathBuf>,
     },
+    /// Restart the driver, e.g. after Windows stopped it (asks for administrator rights)
+    Restart {
+        #[arg(long, hide = true)]
+        result: Option<std::path::PathBuf>,
+    },
     /// Remove the driver and its virtual screens (asks for administrator rights)
     Uninstall {
         #[arg(long, hide = true)]
@@ -285,6 +290,11 @@ fn vdd(cmd: VddCmd) -> Result<()> {
             let ds = d.to_string_lossy().into_owned();
             elevated(&["install", &ds], &result, || vdd::install(&d))?;
             println!("Installed. {:?}", vdd::status());
+            Ok(())
+        }
+        VddCmd::Restart { result } => {
+            elevated(&["restart"], &result, vdd::restart_device)?;
+            println!("Restarted. {:?}", vdd::status());
             Ok(())
         }
         VddCmd::Uninstall { result } => {

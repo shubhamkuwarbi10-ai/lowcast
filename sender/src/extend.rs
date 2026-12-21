@@ -197,6 +197,30 @@ pub fn modes(want: &[Want]) -> Vec<VirtualMode> {
     want.iter().map(|w| w.mode).collect()
 }
 
+/// Sizes the app offers, added to the driver's list up front: picking one later then needs
+/// no driver restart.
+pub const COMMON_MODES: [VirtualMode; 4] = [
+    VirtualMode { w: 1280, h: 720, hz: 60 },
+    VirtualMode { w: 1920, h: 1080, hz: 60 },
+    VirtualMode { w: 2560, h: 1440, hz: 60 },
+    VirtualMode { w: 3840, h: 2160, hz: 60 },
+];
+
+/// How many virtual monitors to keep and which modes to offer. Every driver restart is a
+/// crash of its host process, and Windows stops restarting a driver that crashes too
+/// often, so the pool never shrinks (unused monitors are only taken off the desktop) and
+/// all common modes are added in the same restart as the first screen.
+pub fn pool(want: &[Want], present: usize) -> (usize, Vec<VirtualMode>) {
+    let n = want.len().max(present).max(1);
+    let mut m = modes(want);
+    for c in COMMON_MODES {
+        if !m.contains(&c) {
+            m.push(c);
+        }
+    }
+    (n, m)
+}
+
 /// For each screen, what it is placed next to: the previous screen on the same side, or
 /// the main screen (None). Keeps several "right of" screens in a row instead of stacked.
 pub fn anchors(want: &[Want]) -> Vec<Option<usize>> {
@@ -223,16 +247,26 @@ fn apply(want: &[Want], only: &mut Option<TempLayout>) -> (HashMap<String, Resul
         }
         return (HashMap::new(), false);
     }
-    let ids = match vdd::set_monitors(&modes(want)) {
+    let present = vdd::monitors().map(|m| m.len()).unwrap_or(0);
+    let (n, offer) = pool(want, present);
+    let mut ids = match vdd::set_monitors_pool(n, want.len(), &offer) {
         Ok(ids) => ids,
         // New monitors can arrive switched off (Windows remembers that); switch them on.
-        Err(_) => match displays::set_extend_all().map_err(|e| format!("{e:#}")).and_then(|_| vdd::set_monitors(&modes(want)).map_err(|e| format!("{e:#}"))) {
+        Err(_) => match displays::set_extend_all().map_err(|e| format!("{e:#}")).and_then(|_| vdd::set_monitors_pool(n, want.len(), &offer).map_err(|e| format!("{e:#}"))) {
             Ok(ids) => ids,
             Err(e) => return fail(e),
         },
     };
-    if ids.len() != want.len() {
+    if ids.len() < want.len() {
         return fail(format!("expected {} virtual screens, Windows has {}", want.len(), ids.len()));
+    }
+    // Spare monitors of the pool stay connected but off the desktop.
+    let spare = ids.split_off(want.len());
+    if let Ok(ms) = vdd::monitors() {
+        let on: Vec<&str> = ms.iter().filter(|m| m.active && spare.contains(&m.id)).map(|m| m.id.as_str()).collect();
+        if !on.is_empty() {
+            let _ = displays::switch_off(&on);
+        }
     }
     // Windows may have put the new set of monitors in "Duplicate": modes and positions can
     // only be set per screen once each has its own part of the desktop.
@@ -316,6 +350,23 @@ mod tests {
     fn only_screens_are_not_anchors() {
         let want = [w("a", Side::Right, true), w("b", Side::Right, false)];
         assert_eq!(anchors(&want), vec![None, None]);
+    }
+
+    #[test]
+    fn the_pool_never_shrinks_and_offers_common_sizes() {
+        let one = [w("a", Side::Right, false)];
+        let (n, m) = pool(&one, 0);
+        assert_eq!(n, 1);
+        assert_eq!(m[0], VirtualMode { w: 1920, h: 1080, hz: 60 }, "wanted modes first");
+        assert!(COMMON_MODES.iter().all(|c| m.contains(c)));
+        assert_eq!(m.len(), 4, "no duplicates");
+        assert_eq!(pool(&one, 3).0, 3, "three exist: keep them, use one");
+        assert_eq!(pool(&[], 0).0, 1, "the driver's minimum");
+        let mut odd = w("p", Side::Left, false);
+        odd.mode = VirtualMode { w: 2400, h: 1080, hz: 120 };
+        let (n, m) = pool(&[odd, w("a", Side::Right, false)], 1);
+        assert_eq!(n, 2);
+        assert_eq!(m.len(), 5);
     }
 
     #[test]

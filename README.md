@@ -268,6 +268,19 @@ Safety: "Only this device" is never saved as your display layout. It reverts aft
 stop, or when the app closes. A crash or reboot also brings your screens back. When no
 device uses an extra screen, the virtual screens are taken off the desktop.
 
+**Screen changes and running casts.** Whenever the display layout changes (a screen is
+added, removed, moved or resized, by LowCast or anyone), Windows ends every running screen
+capture. LowCast restarts the capture within about a second, and connected devices stay
+connected. They see a short pause, not a disconnect.
+
+**How the driver is restarted.** Without administrator rights, the driver applies a new
+number of screens, or a new size, by restarting itself. Its host process crashes on purpose
+and Windows starts it again ([upstream issue #351](https://github.com/VirtualDrivers/Virtual-Display-Driver/issues/351)).
+Windows stops restarting a driver that crashes too often. LowCast therefore keeps the
+virtual monitors it made (unused ones are only taken off the desktop) and adds the common
+sizes in one go, so everyday use rarely restarts the driver. If Windows has stopped it
+anyway ("Virtual Display Driver" shows an error in Device Manager), run `lowcast vdd restart`.
+
 Windows sometimes shows a newly added set of monitors as duplicates. LowCast detects
 that and gives each screen its own part of the desktop before sizing and placing it.
 
@@ -302,6 +315,8 @@ and encoded at 60 fps with no copy through the CPU (see "What was tested").
 | `lowcast-bench selftest` (the measuring tool checked against known input) and `run`/`scale` hard checks (handshake, parameter sets, SPS size = Start size, keyframes, no stall > 1 s, sender exits and leaves no FFmpeg behind) | pass |
 | Capturing a chosen display on any GPU (`--display`) | pass on the built-in display (Intel GPU, Quick Sync zero-copy) |
 | Virtual Display Driver 26.12.3 control (`vdd_live` tests): install, settings, 2 monitors and back | pass |
+| A screen added and removed while another screen is cast (`tests/extend_live.rs`) | pass: the cast keeps running (before the fix, FFmpeg's capture ended with DXGI_ERROR_ACCESS_LOST and the receiver was disconnected) |
+| A new extra screen is ready and casting on the first attempt | pass: ready in 1.6 s, 3 rounds (before the fix: 15.8 s, waiting for Windows to switch the screen on by itself) |
 | Extra screens (`tests/extend_live.rs`): two receivers become 1280×720 and 1920×1080 screens in a row right of the main one; each captured at its own size; resizing one restarts only that one; afterwards the PC's layout is exactly as before | pass |
 | "Only this device": the PC's screen switches off, the virtual one becomes main and is captured, it reverts by itself after 15 s without Keep | pass |
 | Casting a virtual screen, 1080p60 with motion (`lowcast-bench`) | pass: 60 fps, NVENC zero-copy (the virtual screen renders on the RTX 3060), about 6% of one core; 3 receivers sharing it: 60 fps each, same GPU load |

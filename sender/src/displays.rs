@@ -341,6 +341,21 @@ pub fn switch_off(ids: &[&str]) -> Result<()> {
     }
 }
 
+/// Put these connected displays on the desktop (each with its own part of it; Windows
+/// places them) and save that, the opposite of [`switch_off`]. Other displays that are
+/// off stay off. Ids already on the desktop are ignored.
+pub fn switch_on(ids: &[&str]) -> Result<()> {
+    #[cfg(windows)]
+    {
+        imp::switch_on(ids)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ids;
+        bail!("changing the display layout is only supported on Windows")
+    }
+}
+
 /// End "Duplicate" between displays: each duplicated display gets its own part of the
 /// desktop (Windows places it next to the others; use `place` after). Saved. Returns
 /// whether anything changed. Unlike Win+P "Extend" this does not depend on what Windows
@@ -826,6 +841,30 @@ mod imp {
                 if t.name.is_empty() { t.path } else { t.name }
             })
             .collect())
+    }
+
+    pub fn switch_on(ids: &[&str]) -> Result<()> {
+        let (all, modes) = query(QDC_ALL_PATHS)?;
+        let target = |p: &DISPLAYCONFIG_PATH_INFO| (luid_u64(p.targetInfo.adapterId), p.targetInfo.id);
+        let source = |p: &DISPLAYCONFIG_PATH_INFO| (luid_u64(p.sourceInfo.adapterId), p.sourceInfo.id);
+        let mut keep: Paths = all.iter().filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0).copied().collect();
+        let n = keep.len();
+        for p in &all {
+            let wanted = || ids.iter().any(|w| w.eq_ignore_ascii_case(&path_monitor_id(p)));
+            // One path per display, each on a desktop source nobody else shows (no duplicate).
+            if !p.targetInfo.targetAvailable.as_bool() || keep.iter().any(|k| target(k) == target(p) || source(k) == source(p)) || !wanted() {
+                continue;
+            }
+            let mut q = *p;
+            q.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            q.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            q.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            keep.push(q);
+        }
+        if keep.len() == n {
+            return Ok(());
+        }
+        apply(&keep, &modes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE)
     }
 
     pub fn unclone() -> Result<bool> {

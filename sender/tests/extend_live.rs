@@ -147,3 +147,163 @@ fn only_this_device_switches_the_pc_screen_off_and_reverts_unless_kept() {
     assert_eq!(physical(), before);
     e.shutdown();
 }
+
+// ----- a cast to a freshly made extra screen ---------------------------------------------
+
+use lowcast::engine::{self, Settings};
+use lowcast::protocol::*;
+use std::io::BufReader;
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+/// Fake receiver for one connection: returns video frames received until `stop`.
+fn sink(stop: Arc<AtomicBool>) -> (std::net::SocketAddr, std::thread::JoinHandle<u64>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return 0 };
+        let hello = Hello {
+            proto: PROTO_VERSION,
+            name: "test sink".into(),
+            display: DisplayInfo { w: 2560, h: 1440, fps: 60 },
+            modes: vec![Mode { codec: Codec::H264, w: 2560, h: 1440, fps: 60 }],
+            audio: false,
+        };
+        write_json_line(&mut s, &hello).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut r = BufReader::new(s);
+        let t0 = Instant::now();
+        loop {
+            match read_json_line::<_, Start>(&mut r) {
+                Ok(_) => break,
+                Err(_) if t0.elapsed() < Duration::from_secs(20) && !stop.load(Ordering::Relaxed) => continue,
+                Err(_) => return 0,
+            }
+        }
+        let (mut frames, mut buf) = (0, Vec::new());
+        while !stop.load(Ordering::Relaxed) {
+            match read_frame(&mut r, &mut buf) {
+                Ok((flags, _)) if flags & (FLAG_AUDIO | FLAG_CONFIG) == 0 => frames += 1,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+        frames
+    });
+    (addr, h)
+}
+
+/// What the app does when a device is cast as an extra screen: wait for the screen, then
+/// cast it at once. The first attempt must work (no "Connection lost, retrying").
+#[test]
+#[ignore]
+fn casting_a_new_extra_screen_works_on_the_first_attempt() {
+    if !installed() {
+        return;
+    }
+    let before = physical();
+    let ffmpeg = lowcast::find_tool("ffmpeg").expect("FFmpeg").to_string_lossy().into_owned();
+    let e = Extend::start();
+    for round in 0..3 {
+        // Start from no extra screen on the desktop, like a fresh app start.
+        e.set(vec![]);
+        wait_idle(&e);
+        let t = Instant::now();
+        e.set(vec![want("tv", 2560, 1440, Side::Right, false)]);
+        let a = wait_assigned(&e, &["tv"]).remove(0);
+        let ready = t.elapsed();
+        let s = Settings {
+            ffmpeg: ffmpeg.clone(),
+            monitor: 0,
+            fps: Some(30),
+            kbps: None,
+            codec: Some(Codec::H264),
+            max_size: None,
+            upscale: false,
+            encoder: None,
+            audio: false,
+            audio_device: None,
+            burst_frames: 8,
+            verbose: false,
+            target: Some(a.target),
+            skip_static: false,
+        };
+        let src = capture::probe_source_size(&s.capture_opts());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, h) = sink(stop.clone());
+        let t = Instant::now();
+        let mut preferred = None;
+        let vol = Arc::new(AtomicU32::new(100));
+        let res = src.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|src| {
+            engine::session(&s, *src, &[addr], &mut preferred, &vol, &mut || t.elapsed() > Duration::from_secs(6), &mut |_| {})
+        });
+        stop.store(true, Ordering::Relaxed);
+        let frames = h.join().unwrap();
+        println!("round {round}: screen ready after {ready:?}, target {:?}, probe {src:?}, session {res:?}, {frames} frames", a.target);
+        assert!(src.is_ok() && res.is_ok() && frames > 30, "round {round}: first attempt failed: probe {src:?}, session {res:?}, frames {frames}");
+    }
+    e.set(vec![]);
+    wait_idle(&e);
+    assert_eq!(physical(), before);
+    e.shutdown();
+}
+
+/// A screen being added or removed (by LowCast or anyone) must not end a cast of another
+/// screen: Windows invalidates every Desktop Duplication session on a layout change.
+#[test]
+#[ignore]
+fn a_layout_change_does_not_end_a_running_cast() {
+    if !installed() {
+        return;
+    }
+    let before = physical();
+    let main = before.iter().find(|d| d.primary).unwrap().clone();
+    let e = Extend::start();
+    e.set(vec![]);
+    wait_idle(&e);
+    let s = Settings {
+        ffmpeg: lowcast::find_tool("ffmpeg").expect("FFmpeg").to_string_lossy().into_owned(),
+        monitor: 0,
+        fps: Some(30),
+        kbps: None,
+        codec: Some(Codec::H264),
+        max_size: Some((1920, 1080)),
+        upscale: false,
+        encoder: None,
+        audio: false,
+        audio_device: None,
+        burst_frames: 8,
+        verbose: false,
+        target: main.capture,
+        skip_static: false,
+    };
+    let src = capture::probe_source_size(&s.capture_opts()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (addr, h) = sink(stop.clone());
+    let done = Arc::new(AtomicBool::new(false));
+    let d2 = done.clone();
+    let caster = std::thread::spawn(move || {
+        let mut preferred = None;
+        let vol = Arc::new(AtomicU32::new(100));
+        engine::session(&s, src, &[addr], &mut preferred, &vol, &mut || d2.load(Ordering::Relaxed), &mut |_| {})
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    // Add a screen, then take it away again, while the main screen is being cast.
+    e.set(vec![want("x", 1920, 1080, Side::Right, false)]);
+    wait_assigned(&e, &["x"]);
+    std::thread::sleep(Duration::from_secs(2));
+    e.set(vec![]);
+    wait_idle(&e);
+    std::thread::sleep(Duration::from_secs(3));
+    let alive = !caster.is_finished();
+    done.store(true, Ordering::Relaxed);
+    let res = caster.join().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let frames = h.join().unwrap();
+    println!("cast still running after the changes: {alive}; session {res:?}; {frames} frames");
+    assert_eq!(physical(), before);
+    e.shutdown();
+    assert!(alive && res.is_ok(), "the cast ended because of the layout change: {res:?}");
+}

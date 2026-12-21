@@ -327,14 +327,41 @@ struct Hub {
     tried_cold: bool,
     audio: Option<(AudioInfo, String, Box<dyn std::any::Any>)>,
     audio_error: Option<String>,
+    /// The capture died under running receivers (e.g. Windows' display layout changed,
+    /// which ends every Desktop Duplication session): the stream they were getting, while
+    /// a new encoder starts for them.
+    lost_plan: Option<Plan>,
+    /// When the capture was restarted for that reason, to give up if it keeps dying.
+    recoveries: Vec<Instant>,
 }
+
+/// Capture restarts allowed in [`RECOVERY_WINDOW`] before the receivers are told it failed.
+const MAX_RECOVERIES: usize = 5;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(30);
 
 impl Hub {
     fn new(entry: Arc<Entry>, cands: Vec<Candidate>, tx: Sender<Ev>) -> Self {
-        Hub { entry, in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)), running: Arc::new(AtomicBool::new(true)), last_restart: Instant::now(), cands, tx, active: Vec::new(), pending: Vec::new(), live: None, starting: None, next_gen: 1, tried_cold: false, audio: None, audio_error: None }
+        Hub { entry, in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)), running: Arc::new(AtomicBool::new(true)), last_restart: Instant::now(), cands, tx, active: Vec::new(), pending: Vec::new(), live: None, starting: None, next_gen: 1, tried_cold: false, audio: None, audio_error: None, lost_plan: None, recoveries: Vec::new() }
     }
 
     fn start_encoder(&mut self) {
+        self.start_encoder_in(Duration::ZERO);
+    }
+
+    /// Restart the capture for the receivers already here, unless it keeps failing.
+    fn recover(&mut self) -> bool {
+        self.recoveries.retain(|t| t.elapsed() < RECOVERY_WINDOW);
+        if self.recoveries.len() >= MAX_RECOVERIES || (self.active.is_empty() && self.pending.is_empty()) {
+            return false;
+        }
+        // Later tries wait a little: the display layout may still be changing.
+        let delay = Duration::from_millis(250 * self.recoveries.len() as u64);
+        self.recoveries.push(Instant::now());
+        self.start_encoder_in(delay);
+        true
+    }
+
+    fn start_encoder_in(&mut self, delay: Duration) {
         let gen = self.next_gen;
         self.next_gen += 1;
         self.starting = Some(gen);
@@ -347,7 +374,10 @@ impl Hub {
         }
         thread::Builder::new()
             .name("lowcast-encode".into())
-            .spawn(move || match capture::start_first_working(&opts, &cands) {
+            .spawn(move || match {
+                thread::sleep(delay);
+                capture::start_first_working(&opts, &cands)
+            } {
                 Ok((mut pipe, first)) => {
                     let ok = tx.send(Ev::Up { gen, cand: pipe.candidate.clone(), first, killer: pipe.killer() }).is_ok();
                     // Runs until this encoder is replaced (killed) or the hub is gone.
@@ -500,8 +530,15 @@ impl Hub {
                     }
                     self.starting = None;
                     self.tried_cold = false;
-                    if let Some((_, old, plan, _)) = self.live.take() {
-                        old.kill();
+                    let before = match self.live.take() {
+                        Some((_, old, plan, _)) => {
+                            old.kill();
+                            Some(plan)
+                        }
+                        None => self.lost_plan.take(),
+                    };
+                    self.lost_plan = None;
+                    if let Some(plan) = before {
                         if !same_stream(&plan, &cand.plan) {
                             // The fallback chose another stream: receivers set up for the
                             // old one must start over.
@@ -567,6 +604,12 @@ impl Hub {
                         return;
                     }
                     self.starting = None;
+                    if self.lost_plan.is_some() {
+                        if self.recover() {
+                            return;
+                        }
+                        self.lost_plan = None; // gave up: tell the receivers below
+                    }
                     if self.live.is_some() && !self.tried_cold {
                         // Some capture APIs allow one duplication per screen: stop the
                         // running encoder and start again (a short pause for everyone).
@@ -582,8 +625,14 @@ impl Hub {
                     }
                 }
                 Ev::Ended { gen, err } => {
-                    if self.live.as_ref().is_some_and(|l| l.0 == gen) {
-                        self.live = None;
+                    if let Some((_, _, plan, _)) = self.live.take_if(|l| l.0 == gen) {
+                        // Keep the receivers connected and start capturing again; they
+                        // continue at the new encoder's parameter sets and keyframe.
+                        self.lost_plan = Some(plan);
+                        if self.starting.is_some() || self.recover() {
+                            return;
+                        }
+                        self.lost_plan = None;
                         for s in self.active.drain(..) {
                             s.member.fail(err.clone());
                         }
